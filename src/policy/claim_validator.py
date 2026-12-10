@@ -1,16 +1,7 @@
-PRIVACY_ACTIONS = {
-    "collect", "gather", "obtain", "receive",
-    "share", "disclose", "sell", "use", "process",
-    "store", "retain", "keep",
-}
+from src.policy.action_normalizer import ACTION_ALIASES, normalize_action
 
-ACTION_CATEGORY = {
-    "collect": "collect", "gather": "collect", "obtain": "collect", "receive": "collect",
-    "share": "share", "disclose": "share",
-    "use": "use", "process": "use",
-    "sell": "sell",
-    "store": "retain", "retain": "retain", "keep": "retain",
-}
+
+PRIVACY_ACTIONS = set(ACTION_ALIASES)
 def validate_claim(claim):
     try:
         problems = []
@@ -28,7 +19,8 @@ def validate_claim(claim):
             problems.append("missing sentence")
 
         action = claim.get("action")
-        action_ok = bool(action) and action in PRIVACY_ACTIONS
+        normalized_action = normalize_action(action)
+        action_ok = normalized_action is not None
         if not action:
             problems.append("missing action")
         elif action not in PRIVACY_ACTIONS:
@@ -62,7 +54,7 @@ def validate_claim(claim):
         }
 
         if action_ok:
-            result["action_category"] = ACTION_CATEGORY[action]
+            result["action_category"] = normalized_action
 
         return result
 

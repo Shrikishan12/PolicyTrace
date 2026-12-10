@@ -8,7 +8,7 @@ def create_request_record(request):
     return {
         "method": request.method,
         "url": request.url,
-        "domain": parsed_url.netloc.lower(),
+        "domain": (parsed_url.hostname or "").lower(),
         "resource_type": request.resource_type,
         "timestamp": time.time()
     }

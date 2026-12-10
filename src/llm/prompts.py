@@ -49,29 +49,18 @@ sell:
 retain:
     store, retain, keep
 
-POLARITY:
-    affirms = the sentence states that the action happens (unconditionally
-        OR under some stated condition — see CONDITIONAL ACTIONS below)
-    denies  = the sentence states that the action does NOT happen, with no
-        exception or condition under which it would happen
-
-CONDITIONAL ACTIONS:
-A sentence of the form "we do not [action] without [condition]" or
-"we will not [action] unless [condition]" logically means the action DOES
-happen, specifically when the condition is met. This is NOT the same as an
-unconditional denial, and must be marked "affirms", not "denies" — marking
-it "denies" would misrepresent the policy as never performing the action at
-all, when it actually describes the circumstances under which it does.
-
-When you identify a conditional action, populate the optional "condition"
-field with the condition stated in the sentence. Leave "condition" as null
-for all other claims.
+POLARITY AND CONDITIONS:
+Use "affirms" if the policy states the action happens in the stated scope;
+use "denies" if the action does not happen in that scope. Either polarity may
+have a condition. Preserve the original scope and conditions, including an
+opening if-clause that applies to multiple actions. Never turn a prerequisite
+into a promise that the action occurs once the prerequisite is met.
 
 Example:
 "We do not collect personal data without the visitor's consent."
     action: collect
-    polarity: affirms
-    condition: "with the visitor's consent"
+    polarity: denies
+    condition: "without the visitor's consent"
 
 Compare to an unconditional denial, where "condition" stays null:
 "We do not sell personal information."

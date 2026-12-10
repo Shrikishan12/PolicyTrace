@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>PolicyTrace: early cookie</title></head>
+<body>
+  <h1>Early-cookie demo</h1>
+  <p><a href="privacy-policy.html">Privacy Policy</a></p>
+  <div aria-label="Cookie consent">
+    <button id="accept">Accept All</button>
+  <button id="reject">Reject All</button>
+  </div>
+  <script>
+    function setDemoCookie() {
+      document.cookie = "policytrace_demo_ad=local_demo; Path=/; SameSite=Lax";
+    }
+    document.getElementById("accept").onclick = setDemoCookie;
+    document.getElementById("reject").onclick = () => {};
+    setDemoCookie();
+  </script>
+</body>
+</html>

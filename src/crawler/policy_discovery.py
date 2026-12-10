@@ -1,5 +1,7 @@
+import re
+
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin
+from urllib.parse import urldefrag, urljoin, urlsplit
 
 
 def find_links(html, base_url):
@@ -9,9 +11,17 @@ def find_links(html, base_url):
 
     for a in soup.find_all("a", href=True):
         text = a.get_text(" ", strip=True)
-        href = a["href"]
+        href = a["href"].strip()
+        if not href or href.startswith("#"):
+            continue
 
-        full_url = urljoin(base_url, href)
+        try:
+            full_url = urldefrag(urljoin(base_url, href)).url
+            parts = urlsplit(full_url)
+            if parts.scheme not in {"http", "https"} or not parts.hostname:
+                continue
+        except ValueError:
+            continue
 
         links.append({
             "text": text,
@@ -23,7 +33,13 @@ def find_links(html, base_url):
 
 def score_privacy_link(link):
     text = link["text"].lower().strip()
-    url = link["url"].lower()
+    path = urlsplit(link["url"]).path.lower()
+
+    if any(
+        label in text
+        for label in ("cookie policy", "privacy settings", "privacy choices", "privacy center")
+    ) and not any(label in text for label in ("privacy policy", "privacy notice")):
+        return 0
 
     score = 0
 
@@ -39,20 +55,17 @@ def score_privacy_link(link):
     elif "privacy" in text:
         score += 6
 
-    if "privacy-policy" in url:
+    if "privacy-policy" in path:
         score += 5
 
-    elif "privacy_policy" in url:
+    elif "privacy_policy" in path:
         score += 5
 
-    elif "privacy" in url:
+    elif "privacy" in path:
         score += 3
 
     if "data protection" in text:
         score += 5
-
-    if "cookie policy" in text:
-        score += 2
 
     return score
 
@@ -76,3 +89,20 @@ def find_privacy_policy(links):
     )
 
     return candidates
+
+def find_cookie_policy(links):
+    """Rank document links, not buttons for changing cookie preferences."""
+    candidates = []
+    for link in links:
+        text = (link["text"] or "").strip().lower()
+        path = urlsplit(link["url"]).path.lower().rstrip("/")
+        if re.search(r"\bcookies? (?:policy|notice|statement)\b", text):
+            score = 10
+        elif path.rsplit("/", 1)[-1] in {
+            "cookies", "cookie-policy", "cookies-policy", "cookie-notice",
+        }:
+            score = 5
+        else:
+            continue
+        candidates.append({**link, "score": score})
+    return sorted(candidates, key=lambda candidate: candidate["score"], reverse=True)

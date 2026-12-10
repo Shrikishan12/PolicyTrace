@@ -1,302 +1,80 @@
 # PolicyTrace
 
-PolicyTrace is a local privacy auditing tool that compares what a website's privacy policy says with what the website actually does in the browser.
+PolicyTrace is a Python prototype for comparing what a website says in its privacy policy with what can be observed in a browser. It shows the original policy wording, the structured claims extracted from it, and what the browser evidence can establish for each claim.
 
-The project focuses on collecting evidence rather than making legal claims.
+## Run PolicyTrace
 
-## Problem
+From the project folder in PowerShell, install the dependencies, spaCy model, and Playwright browser. If your existing virtual environment already has them, start with one of the audit commands below.
 
-A privacy policy tells users how a website claims to handle data, but reading the policy alone does not show what happens technically when the website is opened.
-
-A website may:
-
-- Load third-party services
-- Send requests to external domains
-- Use analytics or tracking services
-- Load embedded content
-- Behave differently before and after consent
-
-Manually investigating these behaviors is difficult for normal users and time-consuming for researchers.
-
-## Proposed Solution
-
-PolicyTrace performs an automated audit:
-
-```
-                    Website URL
-                         |
-                         v
-                 HTTP Crawler
-                         |
-                         v
-              Privacy Policy Discovery
-                         |
-                         v
-               Policy Text Extraction
-                         |
-                         v
-                Rule-Based Analysis
-                  (structured claims:
-                   actor / action / data / entity)
-                         |
-                         v
-                 Policy Claims
-                         |
-                         |
-        +----------------+
-        |
-        v
- (compared against)
-        |
-        v
-                 Playwright Browser
-                         |
-                         v
-              Network Monitoring
-             (pre-consent / accept / reject)
-                         |
-                         v
-               Domain Extraction
-                         |
-                         v
-             First-Party / Third-Party
-                         |
-                         v
-                  EasyPrivacy
-                         |
-                         v
-              Tracker Evidence
-                         |
-        +----------------+
-        |
-        v
-                Alignment Engine
-                         |
-                         v
-                Local LLM (narrative)
-                         |
-                         v
-                Evidence-Based Report
-                         |
-                         v
-                  Streamlit UI
+```powershell
+python -m venv venv
+.\venv\Scripts\python.exe -m pip install -r requirements.txt
+.\venv\Scripts\python.exe -m spacy download en_core_web_sm
+.\venv\Scripts\python.exe -m playwright install chromium
 ```
 
-**Note on where the LLM sits:** claim extraction from policy text is rule-based
-(fast, deterministic, no prompt-tuning needed), not LLM-based. The LLM's role
-is narrower and comes after the Alignment Engine — it turns the structured
-evidence (claims + tracker findings + flagged contradictions) into readable
-report prose. This was a deliberate scope decision to fit a one-week build:
-rule-based extraction is far less risky to get working reliably than iterating
-LLM prompts under time pressure, and it keeps the "evidence, not legal
-conclusions" philosophy easy to enforce, since every claim traces back to a
-regex match on a specific sentence rather than a model's interpretation.
+**Audit a website from a domain.** PolicyTrace adds HTTPS, follows redirects during policy discovery, and tries to locate the policy. It has official policy fallbacks for Claude and ChatGPT.
 
-## Current Status
-
-The project is being developed incrementally.
-
-### Completed
-
-- HTTP website fetching
-- Website link extraction
-- Privacy policy link discovery
-- Privacy policy fetching
-- Privacy policy text extraction
-- Basic rule-based policy analysis
-- Playwright browser automation
-- Network request capture
-- Request URL/domain extraction
-- First-party / third-party classification
-
-### Currently Working On
-
-- EasyPrivacy integration
-- Tracker/request matching
-- Structured network evidence
-
-### Future
-
-- Cookie/consent detection
-- Before-consent vs after-consent comparison
-- Structured privacy-policy claims (actor/action/data/entity pattern)
-- Policy vs observed behavior alignment
-- SQLite audit storage
-- Streamlit dashboard
-- Local LLM report narrative
-- Agent-based audit orchestration
-
-## Technology Stack
-
-| Component | Technology | Why this instead of hand-rolled code |
-|---|---|---|
-| Programming language | Python | — |
-| HTTP crawler | Requests | — |
-| HTML parsing | BeautifulSoup | — |
-| Policy text extraction | **trafilatura** | Automatically strips nav/footer/boilerplate from policy pages; hand-tuned tag-stripping breaks per-site and produces the "content too short" failure mode |
-| Domain classification | **tldextract** | Correctly handles multi-part suffixes (e.g. `.co.uk`) and subdomains; naive string splitting misclassifies these |
-| Browser automation | Playwright | Executes JS, so it sees JS-injected trackers a raw HTTP fetch would miss |
-| Browser | Chromium | — |
-| Policy claim extraction | Rule-based, pattern inspired by PolicyLint's `[actor][action][data_object][entity]` sentence structure | Produces structured, polarity-aware claims ("does NOT share email with third parties") instead of flat keyword hits; simple enough to hand-code without an NLP pipeline |
-| Tracker/entity knowledge | **DuckDuckGo Tracker Radar** (`entities/*.json` for ownership, `domains/*.json` for category/fingerprinting data), plus **Disconnect's `services.json`** as a lightweight fallback for domains Tracker Radar doesn't cover | Static JSON, no filter-syntax parsing needed (dropped `adblockparser`/EasyPrivacy as primary — that library is unmaintained). Solves both tracker categorization and the same-owner-different-domain problem in one dataset. Licensed CC BY-NC-SA 4.0 — cited in the report, fine for non-commercial student use. |
-| Database | SQLite (stdlib `sqlite3`, no ORM) | Small enough scale that SQLAlchemy adds overhead without benefit |
-| LLM | Ollama | Local, free, no API key — appropriate for a student project |
-| LLM framework | LangChain | Single prompt template for report narrative generation, not multi-step chains yet |
-| Dashboard | Streamlit | `st.dataframe()`/`st.json()` cover most display needs with minimal custom UI |
-| Visualization | Plotly | — |
-
-## Project Philosophy
-
-PolicyTrace should distinguish between:
-
-- Observed evidence
-- Known information
-- Unknown information
-- Possible inconsistency
-
-The system should not make unsupported statements such as:
-
-"No tracker exists."
-
-Instead, it should say:
-
-"No known tracker was identified using the current detection method."
-
-Similarly:
-
-"Privacy policy not found"
-
-should not automatically mean:
-
-"The website has no privacy policy."
-
-It means:
-
-"The current discovery method could not confidently identify a privacy policy."
-
-## Current Network Monitoring
-
-Example (from a real test run):
-
-Website: a college site
-
-Observed:
-
-```
-Total requests: 156
-First-party requests: 97
-Third-party requests: 59
+```powershell
+.\venv\Scripts\python.exe -m src.alignment.alignment_engine claude.ai
 ```
 
-Third-party domains included Meta Pixel (`connect.facebook.net`), Facebook CDN,
-and YouTube embeds — a genuine finding, not a synthetic example.
+**Analyze a policy directly.** A page recognized as a privacy policy produces a policy-only report without opening Playwright.
 
-These observations are collected through Playwright.
-
-## First Party vs Third Party
-
-The current implementation compares the registrable domain (via `tldextract`)
-of each request against the registrable domain of the site being audited.
-
-**Known limitation, observed directly during testing — now solved:** a
-site's own infrastructure spread across multiple owned domains (e.g.
-`chatgpt.com` calling `cdn.openai.com` and `bzr.openai.com`) was originally
-classified as third-party, even though it belongs to the same organization.
-Pure domain-matching cannot tell "different domain, same owner" apart from
-"different domain, actual third party."
-
-**This is solved by DuckDuckGo Tracker Radar's entity data.** Each entity
-file (e.g. `entities/Google LLC.json`) lists every domain a company owns.
-Classification now checks entity ownership, not just domain strings: two
-different domains are still "first-party (same owner)" if the same entity
-owns both. Tested directly against the domains from a real chatgpt.com audit:
-`cdn.openai.com` and `bzr.openai.com` now correctly resolve to
-`first-party (same owner)` instead of being misflagged as third-party, while
-`accounts.google.com` correctly stays flagged as `third-party (Google)`.
-
-Tracker Radar's own dataset only covers ad-tech/tracking companies, so a
-small `data/custom_entities/` folder (same JSON schema) supplements it for
-non-tracking organizations like a site's own CDN — the same technique
-Tracker Radar uses internally (`entity_map.json`), just scoped to the sites
-this project actually audits.
-
-Third-party does NOT automatically mean tracker. A third-party domain may
-provide fonts, video, CDN resources, social content, analytics, advertising,
-or tracking — tracker identification is a separate stage (EasyPrivacy
-matching).
-
-## Tracker Radar / entity resolution
-
-DuckDuckGo Tracker Radar is used both to classify third-party domains by
-category (advertising, analytics, social, etc. — from `domains/*.json`) and,
-just as importantly, to resolve domain *ownership* (`entities/*.json`) so
-that a company's own infrastructure spread across multiple domains isn't
-misclassified as an unrelated third party.
-
-Important limitation, same spirit as before:
-
-```
-Tracker Radar category match      !=   Proof of malicious tracking
-No Tracker Radar match            !=   Proof that no tracking exists
+```powershell
+.\venv\Scripts\python.exe -m src.alignment.alignment_engine anthropic.com/legal/privacy
 ```
 
-PolicyTrace preserves this uncertainty in its reporting language.
+**Supply a policy explicitly for a website audit.** The first argument stays the browser target. The policy comes from the address passed to `--policy-url`.
 
-## Example Future Report
-
-```
-Website: example.com
-
-Privacy Policy: Found
-
-Network Requests: 156
-First-party: 97
-Third-party: 59
-Known filter-list matches: 3
-Unknown third-party requests: 4
-
-Potential policy inconsistency: Detected
-
-Evidence:
-  Policy claim (extracted): actor=we, action=NOT share, data=analytics
-    information, entity=third parties
-  Observed: a network request matched a known analytics/tracking rule
+```powershell
+.\venv\Scripts\python.exe -m src.alignment.alignment_engine claude.ai --policy-url https://www.anthropic.com/legal/privacy
 ```
 
-The system provides evidence for further investigation, not a legal
-conclusion.
+The CLI also accepts `--url`. With no arguments it uses the college demo site, `vtpoddar.com`.
 
-## Privacy
+Set `GROQ_API_KEY` in the project’s `.env` to enable successful Groq review. The pipeline reviews only unclear or incomplete sentences, with at most three attempts per analysis and no automatic retries. It preserves validated local claims if review fails or changes their meaning and stops optional review on HTTP 429. Groq receives the policy sentence and its candidate claim fields. Browser observations stay outside that call.
 
-The intended architecture is local-first. Website data, browser observations,
-and reports should remain on the user's computer. The project is not intended
-to be a legal compliance certification system.
+## Check the two local demo pages
 
-## Project Goals
+From the project folder, run the following command after installing the dependencies and Chromium.
 
-### College Project
+```powershell
+.\venv\Scripts\python.exe verify_demo.py
+```
 
-Demonstrate: web crawling, rule-based analysis, browser automation, network
-monitoring, open-source AI, LLM integration, SQLite, Streamlit, AI agents.
+The script opens each page in a fresh browser session and checks the result before any consent click. Both pages load exclusively from the local server. The waiting page should show zero new cookies and `NOT_VERIFIABLE_WITH_CURRENT_TEST`. The early-cookie page should show the known demo advertising cookie and `POTENTIAL_MISMATCH`. Both pages should report zero third-party requests. The script supplies the claim directly and runs without a Groq key.
 
-### Long-Term Goal
+## How it works
 
-Develop PolicyTrace into an evidence-based privacy auditing platform that can
-automatically investigate discrepancies between privacy claims and observable
-website behavior.
+| Stage | Current implementation |
+|---|---|
+| Policy discovery and extraction | Requests and BeautifulSoup fetch the page, rank privacy links, and extract the policy text. |
+| Claim analysis | spaCy finds candidate actions in relevant sentences. Validation and action normalization produce structured claims. Groq reviews the sentence and candidates, with validated spaCy claims available as a fallback. |
+| Browser observation | Playwright records page-load requests and cookies. If it recognizes consent controls, the pipeline can run separate Accept and Reject sessions and record whether each click succeeded. |
+| Domain and tracker classification | `tldextract` compares registrable domains. The local DuckDuckGo Tracker Radar dataset provides available ownership and category metadata for third-party domains. Domain classification in the active browser flow uses the registrable domain. |
+| Alignment and reporting | Python rules evaluate the claims against available evidence. Fixed templates explain each claim in plain language alongside the original wording and structured fields. |
 
-## Limitations
+The active CLI is [the alignment engine](src/alignment/alignment_engine.py). See [the project plan](PROJECT_PLAN.md) for the remaining steps.
 
-The project may not detect:
+## Reading the report
 
-- Every tracking mechanism
-- Tracking performed entirely inside first-party infrastructure
-- Behavior hidden behind authentication
-- All JavaScript-generated behavior
-- All consent mechanisms
-- All privacy-policy claims
+A claim can include an action, polarity, data object, condition, and recipient. `affirms` means the policy describes or permits the practice under the given scope. `denies` means the policy says the practice does not occur under that scope. One policy sentence can contain multiple actions, so the same sentence can currently appear under several claim IDs.
 
-Results depend on browser configuration, website state, network conditions,
-filter-list coverage, policy extraction quality, and detection rules.
-Therefore results should be treated as automated evidence, not legal
-conclusions.
+A request to an analytics domain shows network activity. A browser cookie shows cookie activity. Establishing that a particular data item was shared requires evidence that ties the item to the action, recipient, and applicable conditions. The prototype inspects request metadata and cookie activity. Direct payload inspection is outside the current demo scope.
+
+| Report status | Meaning |
+|---|---|
+| `NOT_TESTABLE` | The browser found no recognized consent control. Accept and Reject are skipped in this case. Page-load activity can still be measured. |
+| `OBSERVED_ACTIVITY` | Relevant browser activity was observed, with the strength of that evidence explained in the report. |
+| `NOT_VERIFIABLE_WITH_CURRENT_TEST` | The current page-load test cannot evaluate the claim. |
+| `INSUFFICIENT_EVIDENCE` | The run did not produce enough matching evidence to assess the claim. |
+
+Results apply to the tested browser session, page, and observation window. Tracker Radar matches provide context for investigation. The report makes no legal compliance determination.
+
+## Prototype status
+
+- The policy-only path was verified live against Anthropic’s policy. The Claude and ChatGPT discovery paths resolved to their official policy pages. The local extraction check verifies that claims were generated. Claim accuracy still needs a hand-checked sample.
+- Consent-button matching passed local checks for supported labels, capitalization and whitespace, and unrelated buttons. A full current browser run with a confirmed Accept and Reject remains to be verified.
+- The CLI report shows the baseline and confirmed Accept and Reject outcomes. For a confirmed click it lists likely tracking domains observed afterward, domains first seen after the click, and newly created cookies. Claim-by-claim alignment uses the baseline. Failed or unavailable browser tests have explicit statuses.
+- SQLite audit history, Streamlit, and the final college report and slides follow the working prototype.

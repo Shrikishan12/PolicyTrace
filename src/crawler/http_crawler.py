@@ -2,6 +2,10 @@ import requests
 
 
 def fetch_page(url):
+    return fetch_page_response(url).text
+
+
+def fetch_page_response(url):
     response = requests.get(
         url,
         timeout=10,
@@ -12,4 +16,4 @@ def fetch_page(url):
 
     response.raise_for_status()
 
-    return response.text
+    return response

@@ -2,7 +2,7 @@ import os
 import json
 
 from dotenv import load_dotenv
-from groq import Groq
+from groq import Groq, RateLimitError
 
 from src.llm.schema import CLAIM_SCHEMA
 from src.llm.prompts import (
@@ -27,7 +27,7 @@ def create_groq_client():
             return None
 
         return Groq(
-            api_key=api_key
+            api_key=api_key, max_retries=0, timeout=10.0
         )
 
     except Exception as ex:
@@ -96,8 +96,10 @@ def call_groq(
 
         return json.loads(content)
 
+    except RateLimitError:
+        raise
     except Exception as ex:
         print(
-            f"[ERROR] Groq request failed: {ex}"
+            f"[ERROR] Groq request failed: {type(ex).__name__}"
         )
         return None

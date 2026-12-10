@@ -19,12 +19,15 @@ def load_nlp_model():
         return None
 
 
-def get_phrase(token):
+def get_phrase(token, keep_conjunction=False):
     try:
         token_indices = {token.i}
         for child in token.children:
             if child.dep_ in {"det", "amod", "compound", "poss"}:
                 token_indices.add(child.i)
+        if keep_conjunction and token.conjuncts:
+            for member in (token, *token.conjuncts):
+                token_indices.update(child.i for child in member.children if child.dep_ == "cc")
         for conjunct in token.conjuncts:
             token_indices.add(conjunct.i)
             for child in conjunct.children:
@@ -41,7 +44,7 @@ def find_direct_actor(action_token):
     try:
         for child in action_token.children:
             if child.dep_ == "nsubj":
-                return get_phrase(child)
+                return get_phrase(child, keep_conjunction=True)
         return None
     except Exception as ex:
         print(f"[ERROR] Direct actor extraction failed: {ex}")
@@ -68,6 +71,31 @@ def find_actor(action_token):
     except Exception as ex:
         print(f"[ERROR] Actor extraction failed: {ex}")
         return None
+
+
+def is_visitor_instruction(action_token):
+    """Ignore visitor-side actions, including nested browser help directions."""
+    actor = (find_actor(action_token) or "").strip().casefold()
+    visitor = actor in {"you", "yourself"} or actor.startswith(("your browser", "your device"))
+    if visitor:
+        return True
+
+    # A named party's assertion is not excluded by nearby instructional words.
+    # Only unresolved/browser-side actions need the surrounding grammar check.
+    if actor and actor not in {"browser", "the browser", "browsers", "device", "the device"}:
+        return False
+    instruction_verbs = {
+        "tell", "show", "instruct", "notify", "explain", "prevent", "block",
+        "disable", "configure", "manage", "learn",
+    }
+    current = action_token
+    for _ in range(8):
+        if current.head == current:
+            break
+        current = current.head
+        if current.lemma_.casefold() in instruction_verbs:
+            return True
+    return False
 
 
 def find_direct_data_object(action_token):
@@ -133,22 +161,12 @@ def find_data_object(action_token, visited=None):
 
 def find_entity(action_token):
     try:
-        preferred_prepositions = {"with", "to", "by"}
-        actions_to_check = [action_token]
-        actions_to_check.extend(list(action_token.conjuncts))
-
-        for current_action in actions_to_check:
-            for token in current_action.subtree:
-                if token.dep_ == "prep" and token.text.lower() in preferred_prepositions:
-                    for child in token.children:
-                        if child.dep_ == "pobj":
-                            return get_phrase(child)
-
-        if action_token.dep_ == "conj":
-            parent = action_token.head
-            entity = find_entity(parent)
-            if entity:
-                return entity
+        # A recipient belongs to this action, not to a coordinated verb.
+        for token in action_token.children:
+            if token.dep_ == "prep" and token.text.lower() in {"with", "to"}:
+                for child in token.children:
+                    if child.dep_ == "pobj":
+                        return get_phrase(child)
 
         return None
     except Exception as ex:
@@ -248,8 +266,36 @@ def resolve_data_reference(data_object, sentence):
         return data_object
 
 
+def find_leading_condition(sentence, action):
+    """Keep a leading if/unless clause on the actions it governs."""
+    marker = sentence[0]
+    if marker.lower_ not in {"if", "unless"} or marker.dep_ != "mark":
+        return None
+
+    condition_verb = marker.head
+    if condition_verb.dep_ != "advcl":
+        return None
+
+    # The condition can also apply to a coordinated action with the same subject.
+    governing_action = condition_verb.head
+    current = action
+    while current != governing_action and current.dep_ == "conj":
+        if any(child.dep_ in {"nsubj", "nsubjpass", "csubj"} for child in current.children):
+            return None
+        current = current.head
+    if current != governing_action:
+        return None
+
+    end = condition_verb.right_edge.i + 1
+    if not marker.i < end <= action.i:
+        return None
+    return sentence.doc[marker.i:end].text.rstrip(" ,;")
+
+
 def extract_claim(sentence, action_token):
     try:
+        if is_visitor_instruction(action_token):
+            return None
         actor = find_actor(action_token)
         data_object = find_data_object(action_token)
         entity = find_entity(action_token)
@@ -265,6 +311,7 @@ def extract_claim(sentence, action_token):
             "polarity": polarity,
             "data_object": data_object,
             "entity": entity,
+            "condition": find_leading_condition(sentence, action_token),
         }
     except Exception as ex:
         print(f"[ERROR] Claim extraction failed: {ex}")
