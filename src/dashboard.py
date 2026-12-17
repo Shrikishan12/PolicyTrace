@@ -90,12 +90,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_content(history.recent())
         if match := re.fullmatch(r"/history/(\d{1,12})", path):
             report = history.read(int(match[1]))
+            if report:
+                report["report_id"] = int(match[1])
             return self.send_content(report, code=200 if report else 404)
         self.send_error(404)
 
     def do_POST(self):
         if (not self.allowed() or self.headers.get("Origin") != self.origin
-                or self.headers.get_content_type() != "application/json" or self.path != "/audit"):
+                or self.headers.get_content_type() != "application/json" or self.path not in {"/audit", "/explain"}):
             return self.send_error(403)
         if not AUDIT_LOCK.acquire(blocking=False):
             return self.send_content({"error": "Another audit is running."}, code=409)
@@ -106,12 +108,27 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict):
                 raise ValueError("Invalid audit request.")
+            if self.path == "/explain":
+                # Only explain a server-side record. Never forward text from the browser.
+                key = data.get("report_id")
+                if set(data) != {"report_id"} or type(key) is not int or not 0 < key < 10**12:
+                    raise ValueError("Select a saved report.")
+                saved = history.read(key)
+                if not saved or saved.get("demo"):
+                    raise ValueError("Select a website report.")
+                if saved.get("explanation"):
+                    return self.send_content(saved["explanation"])
+                from src.llm.evidence_summary import explain_report
+                explanation = explain_report(saved)
+                if explanation["generated"]:
+                    history.save_explanation(key, explanation)
+                return self.send_content(explanation)
             if "demo" in data or "observations" in data:
                 raise ValueError("Only website audits are supported.")
             target = normalize_web_url(data.get("target", ""))
             policy, behavior = run_audit(target, data.get("policy"), data.get("scope", "cookies"))
             report = build_report(target, policy, behavior)
-            history.save(report)
+            report["report_id"] = history.save(report)
             self.send_content(report)
         except ValueError as error:
             self.send_content({"error": str(error)}, code=400)

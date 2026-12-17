@@ -1,3 +1,11 @@
+# Plain language evidence explanations
+
+Added an optional Groq explanation to the dashboard and CLI. The new feature explains the audit after collection. It keeps counts and verdicts under local control and labels local fallback text separately. Stored reports can be explained without visiting the site again.
+
+# Partial browser visits
+
+When the first page responds with HTTP 200 but does not finish loading within 20 seconds, PolicyTrace can report the cookies and requests seen on a readable page from the requested site. Partial captures skip consent clicks and policy comparison. Blocked visits and verification screens remain excluded. Older saved reports are unchanged.
+
 # Website only cleanup
 
 Separated development and demonstration files from live audits. Removed the demo controls and server routes. Retained saved reports, Tracker Radar data and optional runtime imports. See PolicyTrace_Archive/changes.json for the exact file list.

@@ -35,3 +35,10 @@ def read(audit_id):
     with connection() as db:
         row = db.execute("SELECT report FROM audits WHERE id=?", (audit_id,)).fetchone()
         return json.loads(row[0]) if row else None
+
+
+def save_explanation(audit_id, explanation):
+    """Keep the original observations and classifications intact."""
+    with connection() as db:
+        db.execute("UPDATE audits SET report=json_set(report, '$.explanation', json(?)) WHERE id=?",
+                   (json.dumps(explanation), audit_id))

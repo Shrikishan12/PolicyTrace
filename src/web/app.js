@@ -113,6 +113,7 @@ function renderOverview(top, data, assessed) {
     "INSUFFICIENT_EVIDENCE"].includes(c.status)).length;
   const titles = {
     observations_only: "Browser observations only",
+    partial_baseline: "Partial browser visit",
     baseline_unavailable: "Browser visit unavailable",
     policy_only: "Policy analysis only",
     alignment_incomplete: "Comparison incomplete",
@@ -123,6 +124,8 @@ function renderOverview(top, data, assessed) {
   let note;
   if (mode === "observations_only") {
     note = coverage.detail + " Browser observations are available below. No policy comparison was possible.";
+  } else if (mode === "partial_baseline") {
+    note = "The page responded but did not finish loading. Counts cover only the captured part of this visit. PolicyTrace skipped consent clicks and left policy claims unassessed.";
   } else if (mode === "baseline_unavailable") {
     const visit = base?.http === 403
       ? "The website refused the browser visit (HTTP 403)."
@@ -142,7 +145,7 @@ function renderOverview(top, data, assessed) {
   for (const [name, value] of [
     ["Claims in scope", coverage.count],
     ["With related cookies", assessed ? related : null],
-    ["Cookies at load", base?.cookies?.length],
+    [mode === "partial_baseline" ? "Cookies observed so far" : "Cookies at load", base?.cookies?.length],
     ["Third party requests", base?.third_party]
   ]) {
     const cell = add(metrics, "div");
@@ -285,6 +288,50 @@ function claimFilters(root, data) {
   return entries;
 }
 
+function explanationPanel(parent, data) {
+  if (data.demo || !data.report_id) return;
+  const panel = add(parent, "div", null, "plain-evidence");
+  const heading = add(panel, "div", null, "heading");
+  add(heading, "h3", "What does this mean?");
+  const button = add(heading, "button", "Explain evidence with Groq", "link");
+  button.type = "button";
+  const info = add(panel, "p", "Sends counts, outcomes and a general policy example when available. Site addresses, original policy text, cookie names and raw requests stay local.", "explain-info");
+  const content = add(panel, "div");
+  content.setAttribute("aria-live", "polite");
+  function draw(result) {
+    content.replaceChildren();
+    button.hidden = result.generated;
+    button.textContent = "Retry with Groq";
+    info.hidden = result.generated;
+    if (result.notice) add(content, "p", result.notice, "explain-info");
+    for (const item of result.cards) {
+      const row = add(content, "div", null, "plain-row");
+      add(row, "strong", item.title);
+      add(row, "p", item.fact, "plain-fact");
+      add(row, "p", item.meaning);
+      add(row, "small", item.source === "Groq" ? "AI explanation" : "Local explanation");
+    }
+    if (result.generated)
+      add(content, "p", "Groq explains the observations in plain language. Check the original evidence below for accuracy.", "explain-credit");
+  }
+  if (data.explanation) draw(data.explanation);
+  button.onclick = async () => {
+    button.disabled = true;
+    button.textContent = "Explaining…";
+    try {
+      const result = await request("/explain", {method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({report_id: data.report_id})});
+      data.explanation = result;
+      draw(result);
+    } catch (error) {
+      button.textContent = "Retry with Groq";
+      info.textContent = error.message + " The original audit is unchanged.";
+    } finally {
+      button.disabled = false;
+    }
+  };
+}
+
 function show(data) {
   const root = $("report");
   root.hidden = false;
@@ -299,6 +346,7 @@ function show(data) {
     (data.demo ? "Local browser demo" : data.scope === "all" ? "All claims" : "Cookie claims"));
   const assessed = data.claims.filter(c => c.status !== "NOT_ASSESSED").length;
   renderOverview(top, data, assessed);
+  explanationPanel(top, data);
   add(top, "h3", "Policy sources");
   add(top, "p", [data.policy_status, data.discovery, data.policy_error].filter(Boolean).join(" · "));
   for (const doc of data.documents) {
@@ -318,12 +366,17 @@ function show(data) {
         const transport = phase.retry_transport === "HTTP/1.1" ? " with HTTP/1.1" : "";
         add(top, "p", labels[phase.phase] + " retried" + transport + " after " + phase.retry_reason + ". Only the second visit is reported.");
       }
+      if (phase.status === "PARTIAL") {
+        add(top, "p", "Capture stopped " + (phase.error_stage || "while the page was loading") +
+          ". A zero covers only this interval. Unavailable means the measurement could not be made.");
+        continue;
+      }
       if (phase.status !== "browser_test_failed") continue;
       const step = phase.error_stage ? " while " + phase.error_stage : "";
       const message = phase.error === "TimeoutError"
         ? "The browser timed out" + step + ". Retry this site. Earlier reports may lack the exact stage."
         : phase.error === "PermissionError"
-        ? "Access was denied" + step + ". Start the dashboard from the same terminal where verify_live.py worked."
+        ? "Access was denied" + step + ". Restart the dashboard with start_policytrace.cmd."
         : step.includes("first page response")
         ? "The browser could not load the page. " + (phase.error?.startsWith("ERR_") ? phase.error + ". " : "") + "Check whether the URL opens on this network. No activity was measured."
         : "Browser capture failed" + step + ". Check page access and Chromium installation.";
@@ -338,10 +391,10 @@ function show(data) {
     for (const p of data.phases) {
       const tr = add(body,"tr");
       add(tr,"td",labels[p.phase]);
-      const state = {OBSERVED: "Observed", NOT_TESTABLE: "No recognized choice",
+      const state = {OBSERVED: "Observed", PARTIAL: "Partial visit", NOT_TESTABLE: "No recognized choice",
         clicked: "Clicked", not_run: "Not run", BLOCKED: "Blocked",
         browser_test_failed: "Visit failed", click_failed: "Click failed"};
-      add(tr,"td",[state[p.status] || p.status, p.error, p.http && "HTTP " + p.http, p.button].filter(Boolean).join(" · "));
+      add(tr,"td",[state[p.status] || p.status, p.status === "PARTIAL" ? null : p.error, p.http && "HTTP " + p.http, p.button].filter(Boolean).join(" · "));
       add(tr,"td",p.cookies?.length ?? "Unavailable");
       if (!data.demo) {
         add(tr,"td",p.first_party ?? "Unavailable");

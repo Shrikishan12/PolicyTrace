@@ -87,12 +87,20 @@ button.solid:disabled{cursor:wait}
 #report{scroll-margin-top:22px}
 #report .heading{align-items:flex-start}
 #report .heading h2{flex:1 1 245px;min-width:0}
+.plain-evidence{margin:18px 0 24px;padding:16px 18px;border:1px solid #beddd7;background:#f5fbfa;border-radius:10px}
+#report .plain-evidence h3{margin:0}
+.plain-evidence .link{font-size:14px}
+.plain-row{border-top:1px solid #d0e5e2;padding:12px 0 2px;margin-top:12px;font-size:14px;break-inside:avoid}
+#report .plain-row p{margin:4px 0}
+#report .plain-fact{color:#162c3b}
+.plain-row small{margin:0;color:#086555;font-weight:600;font-size:12px}
+@media print{.explain-info,.plain-evidence:not(:has(.plain-row)){display:none}}
 .report-actions,.claim-tools{display:flex;gap:16px;align-items:center;flex-wrap:wrap}
 .report-actions button{font-size:14px;color:var(--green);font-weight:650}
 #report .overview{margin-top:20px;padding:16px 18px;border-radius:10px;color:#14534d;background:#e9f7f2}
 #report .overview p{margin:4px 0 0;color:inherit}
 #report .observations_only,#report .policy_only{color:#224e72;background:#eef5fb}
-#report .baseline_unavailable,#report .alignment_incomplete,#report .attention{background:#fff1df;color:#7a4107}
+#report .baseline_unavailable,#report .partial_baseline,#report .alignment_incomplete,#report .attention{background:#fff1df;color:#7a4107}
 .metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:16px 0 24px}
 .metrics div{padding:14px 12px;border:1px solid var(--line);border-radius:10px;display:flex;flex-direction:column;justify-content:space-between;gap:8px}
 .metrics span{font-size:13px;color:var(--muted);line-height:1.35}

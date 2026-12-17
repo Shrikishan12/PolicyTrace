@@ -285,6 +285,7 @@ def summarize_consent_comparison(results):
 
 
 FIRST_RESPONSE = "waiting for the first page response"
+DOM_WAIT_MS = 20000
 
 
 def run_behavior_test(website_url, action=None, headless=False):
@@ -309,7 +310,7 @@ def _run_behavior_attempt(website_url, action, headless, timeout_ms, *, http1=Fa
     stage = "starting Playwright"
     http_status = None
     try:
-        from playwright.sync_api import sync_playwright
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout, sync_playwright
         from src.browser.network_monitor import (
             create_request_record
         )
@@ -373,14 +374,24 @@ def _run_behavior_attempt(website_url, action, headless, timeout_ms, *, http1=Fa
                     "network": {},
                 }
 
-            stage = "waiting for the page DOM (60 seconds)"
-            page.wait_for_load_state("domcontentloaded", timeout=60000)
-            stage = "checking consent controls"
-            page.wait_for_timeout(5000)
+            stage = f"waiting for the page DOM ({DOM_WAIT_MS / 1000:g} seconds)"
+            partial = False
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=DOM_WAIT_MS)
+            except PlaywrightTimeout:
+                # Only an initial visit can supply partial evidence. A stalled
+                # action visit has no post-click observations to report.
+                if action is not None or http_status != 200:
+                    raise
+                partial = True
+            if not partial:
+                stage = "checking consent controls"
+                page.wait_for_timeout(5000)
 
             # Some verification pages return HTTP 200 and set their own cookies.
             # Exclude those visits before any interaction or claim comparison.
-            if is_verification_screen(page.title(), page.locator("body").inner_text(timeout=5000)):
+            body = page.locator("body").inner_text(timeout=2000 if partial else 5000)
+            if is_verification_screen(page.title(), body):
                 final_page = audit_page_url(page.url)
                 browser.close()
                 return {
@@ -390,6 +401,30 @@ def _run_behavior_attempt(website_url, action, headless, timeout_ms, *, http1=Fa
                     "consent": {"action": action, "clicked": False, "status": "BLOCKED",
                                 "reason": "A verification screen replaced the target page."},
                     "cookies": {}, "network": {},
+                }
+            if partial:
+                # A blank shell or unrelated redirect cannot establish a visit.
+                final_page = audit_page_url(page.url)
+                if (not final_page or not body.strip() or not is_first_party(
+                        get_website_domain(final_page), get_website_domain(website_url))):
+                    raise PlaywrightTimeout("No readable page for the requested site")
+                cookies = {}
+                try:
+                    current = get_cookies(context)
+                    cookies["new_after_page_load"] = find_new_cookies(cookies_before, current)
+                except Exception:
+                    # Leave the snapshot absent. A failed read is not zero cookies.
+                    pass
+                # Freeze the request list before closing the incomplete document.
+                captured = list(requests)
+                network = analyze_browser_requests(captured, website_url) if captured else {}
+                browser.close()
+                return {
+                    "website_url": website_url, "action": None, "http_status": http_status,
+                    "final_page": final_page, "consent_clicked": False,
+                    "consent": {"action": None, "clicked": False, "status": "PARTIAL"},
+                    "error_stage": stage, "error": "TimeoutError",
+                    "cookies": cookies, "network": network,
                 }
             recognised_actions = wait_for_consent_actions(page, action, check_preferences=True)
             preferences_available = find_preferences_control(page) is not None
@@ -590,7 +625,7 @@ def run_all_behavior_tests(
 
         baseline_consent = results["pre_consent"].get("consent", {})
         baseline_status = baseline_consent.get("status")
-        if baseline_status in {"BLOCKED", "browser_test_failed"} or (
+        if baseline_status in {"BLOCKED", "browser_test_failed", "PARTIAL"} or (
             baseline_status == "NOT_TESTABLE" and not baseline_consent.get("preferences_available")
         ):
             results["comparison"] = summarize_consent_comparison(results)

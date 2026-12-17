@@ -52,6 +52,9 @@ def phase_report(key, phase, baseline_status):
     if baseline and status in {"not_requested", "NOT_TESTABLE"}:
         row["status"] = "OBSERVED"
         row["choices"] = consent.get("recognised_actions", [])
+    elif baseline and status == "PARTIAL":
+        # Display observed counts without qualifying this visit for alignment.
+        row["partial"] = True
     elif not clicked:
         if status == "clicked":
             row["status"] = "NOT_TESTABLE"
@@ -127,6 +130,8 @@ def build_report(target, policy, behavior, demo=None):
         rows.append(row)
     if behavior is None:
         mode = "policy_only"
+    elif status == "PARTIAL":
+        mode = "partial_baseline"
     elif not phases or phases[0]["status"] != "OBSERVED":
         mode = "baseline_unavailable"
     elif not rows or policy["policy_status"] != "ANALYZED":

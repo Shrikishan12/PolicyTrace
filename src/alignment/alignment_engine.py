@@ -1114,14 +1114,19 @@ def print_detailed_audit_report(website_url, policy_result, behavior_results):
         print("\nBASELINE BROWSER TEST")
         if baseline and baseline.get("http_status") is not None:
             print("Landing page HTTP status:", baseline["http_status"])
-        if baseline_available:
+        if baseline_available or baseline_status == "PARTIAL":
+            if baseline_status == "PARTIAL":
+                print("PARTIAL: Page loading timed out. Only activity captured so far is shown.")
+                print("Consent tests and policy comparison skipped.")
             if baseline_status == "NOT_TESTABLE":
                 print("Consent: NOT_TESTABLE (no recognised consent controls)")
             network = baseline.get("network", {})
             cookies = baseline.get("cookies", {})
-            print("First-party requests:", len(network.get("first_party_requests", [])))
-            print("Third-party requests:", len(network.get("third_party_requests", [])))
-            print("Cookies created:", len(cookies.get("new_after_page_load", [])))
+            def measured(items):
+                return len(items) if isinstance(items, list) else "Unavailable"
+            print("First-party requests:", measured(network.get("first_party_requests")))
+            print("Third-party requests:", measured(network.get("third_party_requests")))
+            print("Cookies created:", measured(cookies.get("new_after_page_load")))
             third_parties = sorted({
                 item["domain"] for item in network.get("third_party_requests", [])
                 if item.get("domain")
@@ -1130,7 +1135,8 @@ def print_detailed_audit_report(website_url, policy_result, behavior_results):
                 print("Third party domains (purpose unconfirmed):", ", ".join(third_parties))
             comparison = behavior_results.get("comparison", {})
             domains = comparison.get("pre_consent_likely_tracking_domains", [])
-            print("Likely tracking domains on initial load:", ", ".join(domains) or "None observed")
+            if "third_party_requests" in network:
+                print("Likely tracking domains on initial load:", ", ".join(domains) or "None observed")
             print("Direct personal-data evidence: Not collected")
         elif baseline_status == "BLOCKED":
             if baseline["consent"].get("reason"):
@@ -1143,7 +1149,7 @@ def print_detailed_audit_report(website_url, policy_result, behavior_results):
             print("Status: Browser results unavailable")
 
         print_consent_comparison(behavior_results, baseline_status)
-        if baseline_available:
+        if baseline_available or baseline_status == "PARTIAL":
             print_tracker_details(behavior_results)
         from src.alignment.cookie_phases import print_cookie_phases
         print_cookie_phases(behavior_results)
@@ -1271,6 +1277,8 @@ def main():
         help="Show cookie-related claims by default, or use all for the full report.",
     )
     parser.add_argument("--groq", action="store_true", help="Enable selective external review of policy sentences.")
+    parser.add_argument("--explain", action="store_true",
+                        help="Ask Groq to explain aggregate audit counts and outcomes in plain language.")
     parser.add_argument("--headed", action="store_true", help="Show Chromium while testing.")
     parser.add_argument("--json", metavar="FILE", help="Write a redacted JSON report.")
     args = parser.parse_args()
@@ -1287,10 +1295,21 @@ def main():
     from src.audit import run_audit, build_report
     policy_result, behavior = run_audit(website_url, policy_url, args.scope, args.groq, not args.headed)
     print_detailed_audit_report(website_url, policy_result, behavior)
+    if args.json or args.explain:
+        report = build_report(website_url, policy_result, behavior)
+    if args.explain:
+        from src.llm.evidence_summary import explain_report
+        explanation = report["explanation"] = explain_report(report)
+        print("\nEVIDENCE EXPLAINED")
+        if explanation["notice"]:
+            print(explanation["notice"])
+        for card in explanation["cards"]:
+            print(f"\n{card['title']} ({card['source']})")
+            print(card["fact"])
+            print(card["meaning"])
     if args.json:
         from pathlib import Path
         import json
-        report = build_report(website_url, policy_result, behavior)
         Path(args.json).write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 
