@@ -12,10 +12,20 @@ CATALOG = {
     ("openai.com", "_fbp", "openai.com"): ("site policy", OPENAI_DOC, "marketing measurement"),
     ("chatgpt.com", "_uetvid", "chatgpt.com"): ("site policy", OPENAI_DOC, "marketing measurement"),
 }
+# Analytics documentation is separate from marketing evidence. Neither
+# a Google Analytics cookie nor a consent preference proves advertising.
+GOV_DETAILS = "https://www.gov.uk/help/cookie-details"
+ANALYTICS_CATALOG = {
+    ("gov.uk", name, domain): ("site policy", GOV_DETAILS, "Google Analytics")
+    for name in ("_ga", "_ga_S5RQ7FTGVR")
+    for domain in ("gov.uk", "www.gov.uk")
+}
+ANALYTICS_OBJECTS = {"google analytics cookies", "google analytics cookie"}
 AD_OBJECTS = {"advertising cookie", "advertising cookies", "marketing cookie", "marketing cookies"}
 
 
 def claim_applies_to_host(claim, behavior):
+    """Check the policy source against the audited site and its known policy hosts."""
     behavior = behavior or {}
     host = (urlsplit(behavior.get("final_page") or behavior.get("website_url") or "").hostname or "").removeprefix("www.")
     source_host = (urlsplit(claim.get("source_url") or "").hostname or "").removeprefix("www.")
@@ -23,7 +33,7 @@ def claim_applies_to_host(claim, behavior):
     return bool(host and source_host in ({host} | policy_hosts.get(host, set())))
 
 
-def documented_cookies(behavior, snapshot):
+def documented_cookies(behavior, snapshot, claim=None):
     behavior = behavior or {}
     host = (urlsplit(behavior.get("final_page") or behavior.get("website_url") or "").hostname or "").removeprefix("www.")
     cookies = behavior.get("cookies", {}).get(snapshot, [])
@@ -31,7 +41,17 @@ def documented_cookies(behavior, snapshot):
     for cookie in cookies:
         name = cookie.get("name")
         domain = str(cookie.get("domain") or "").lstrip(".").lower()
-        entry = CATALOG.get((host, name, domain))
+        key = host, name, domain
+        category = str((claim or {}).get("data_object") or "").strip().lower()
+        if category in ANALYTICS_OBJECTS:
+            entry = ANALYTICS_CATALOG.get(key)
+        elif claim:
+            entry = CATALOG.get(key)
+        else:
+            entry = CATALOG.get(key) or ANALYTICS_CATALOG.get(key)
+        if (claim and category in AD_OBJECTS and host == domain and claim_applies_to_host(claim, behavior)
+                and name in claim.get("advertising_cookie_names", [])):
+            entry = ("site policy", claim["source_url"], "advertising")
         if entry:
             observed[(name, domain)] = {
                 "name": name, "domain": domain, "purpose": entry[2],
@@ -50,22 +70,22 @@ def related_affirmative_cookies(claim, baseline, accept, reject):
     if (
         claim.get("polarity") != "affirms"
         or claim.get("action") not in {"set", "place", "use"}
-        or str(claim.get("data_object") or "").strip().lower() not in AD_OBJECTS
+        or str(claim.get("data_object") or "").strip().lower() not in (AD_OBJECTS | ANALYTICS_OBJECTS)
         or str(claim.get("actor") or "").strip().lower() not in {"we", "us", "our company"}
-        or claim.get("condition") or claim.get("entity")
+        or claim.get("condition") or claim.get("entity") or claim.get("permission") or claim.get("qualifier")
     ):
         return []
 
     matches = [
         {**item, "phase": "page load (no consent click)"}
-        for item in documented_cookies(baseline, "new_after_page_load")
+        for item in documented_cookies(baseline, "new_after_page_load", claim)
         if claim_applies_to_host(claim, baseline)
     ]
     for action, behavior in (("accept", accept), ("reject", reject)):
         if clicked(behavior, action) and claim_applies_to_host(claim, behavior):
             matches.extend(
                 {**item, "phase": f"first observed after {action.title()}"}
-                for item in documented_cookies(behavior, "new_after_action")
+                for item in documented_cookies(behavior, "new_after_action", claim)
             )
     return matches
 

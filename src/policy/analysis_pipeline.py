@@ -1,12 +1,15 @@
 import re
+from functools import lru_cache
 import spacy
 from groq import RateLimitError
-from src.policy.audit_scope import in_audit_scope
+from src.policy.audit_scope import in_audit_scope, is_cookie_choice_pair
+from src.policy.cookie_declarations import split_cookie_claims
 
 
 MAX_GROQ_REVIEWS = 3
 
 from src.policy.relevance_filter import (
+    is_policy_label,
     is_privacy_relevant
 )
 
@@ -29,6 +32,7 @@ from src.llm.groq_client import (
 )
 
 
+@lru_cache(maxsize=1)
 def load_nlp_model():
     try:
         return spacy.load(
@@ -161,11 +165,13 @@ def deduplicate_claims(claims):
     seen = set()
 
     for claim in claims:
+        if is_cookie_choice_pair(claim.get("sentence")):
+            continue
         key = tuple(
             str(claim.get(field) or "").strip().lower()
             for field in (
-                "sentence", "action", "polarity", "data_object",
-                "condition", "entity",
+                "sentence", "actor", "action", "polarity", "data_object",
+                "condition", "entity", "qualifier", "permission",
             )
         )
 
@@ -183,12 +189,15 @@ def explicit_consent_denials(sentence):
     match = re.fullmatch(
         rf"we do not (?P<verbs>{verb}(?:(?:\s*,\s*(?:or\s+)?|\s+or\s+){verb})*)"
         r"\s+(?P<object>[\w -]+?)\s+(?P<condition>(?:before|without) "
-        r"(?:(?:their|your) )?(?:explicit )?consent)\.?",
+        r"(?:(?:(?:their|your) )?(?:explicit )?consent|you accept(?: them)?))\.?",
         text.strip(), flags=re.I,
     )
     if not match:
         return []
     data = re.sub(r" from (?:visitors|users)$", "", match["object"], flags=re.I)
+    if re.search(r"\b(?:with|to|if|unless|but)\b", data, re.I):
+        # Let the dependency parser separate recipients from the data phrase.
+        return []
     return [
         normalize_claim_action(dict(sentence=sentence, actor="We", action=action,
                                     data_object=data, polarity="denies",
@@ -262,7 +271,7 @@ def analyze_policy_claims(policy_text, scope="all", review_limit=None):
         nlp = load_nlp_model()
 
         if nlp is None:
-            return []
+            raise RuntimeError("Install the en_core_web_sm spaCy model.")
 
         # --------------------------------
         # Parse complete policy once
@@ -286,7 +295,7 @@ def analyze_policy_claims(policy_text, scope="all", review_limit=None):
                 sentence.text.strip()
             )
 
-            if not sentence_text or sentence_text.endswith("?"):
+            if not sentence_text or sentence_text.endswith("?") or is_policy_label(sentence):
                 continue
 
             # --------------------------------
@@ -305,10 +314,10 @@ def analyze_policy_claims(policy_text, scope="all", review_limit=None):
                 )
                 continue
 
-            if not relevant:
-                continue
-
             actions = find_privacy_actions(sentence)
+            # Lemmas also cover inflections such as "shared" and "disclosed".
+            if not relevant and not actions:
+                continue
             has_visitor_action = any(is_visitor_instruction(action) for action in actions)
             if actions and has_visitor_action and all(is_visitor_instruction(action) for action in actions):
                 # Do not allow model fallback to turn user instructions into a claim.
@@ -365,10 +374,7 @@ def analyze_policy_claims(policy_text, scope="all", review_limit=None):
             else:
                 final_claims.extend(valid_spacy_claims)
 
-        return deduplicate_claims(final_claims)
+        return deduplicate_claims(split_cookie_claims(final_claims))
 
     except Exception as ex:
-        print(
-            f"[ERROR] Policy claim analysis failed: {ex}"
-        )
-        return []
+        raise RuntimeError("Policy extraction failed. Check the spaCy model and document size.") from ex

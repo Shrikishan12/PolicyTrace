@@ -2,7 +2,7 @@
 
 
 ACTION_ALIASES = {
-    "collect": "collect", "gather": "collect", "obtain": "collect",
+    "set": "set", "place": "place", "collect": "collect", "gather": "collect", "capture": "collect", "obtain": "collect",
     "receive": "collect", "share": "share", "disclose": "share",
     "sell": "sell", "use": "use", "process": "use",
     "store": "retain", "retain": "retain", "keep": "retain",

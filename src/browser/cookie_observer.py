@@ -4,19 +4,8 @@
 
 def get_cookies(context):
 
-    try:
-
-        cookies = context.cookies()
-
-        return cookies
-
-    except Exception as ex:
-
-        print(
-            f"[ERROR] Could not read browser cookies: {ex}"
-        )
-
-        return []
+    # A failed read must invalidate this phase, not appear as zero cookies.
+    return simplify_cookies(context.cookies())
 
 
 # ---------------------------------------------------------
@@ -35,6 +24,7 @@ def simplify_cookies(cookies):
                 "name": cookie.get("name"),
                 "domain": cookie.get("domain"),
                 "path": cookie.get("path"),
+                "partitionKey": cookie.get("partitionKey"),
                 "expires": cookie.get("expires"),
                 "httpOnly": cookie.get("httpOnly"),
                 "secure": cookie.get("secure"),
@@ -90,7 +80,8 @@ def find_new_cookies(
             (
                 cookie.get("name"),
                 cookie.get("domain"),
-                cookie.get("path")
+                cookie.get("path"),
+                cookie.get("partitionKey")
             )
             for cookie in before_cookies
         }
@@ -102,7 +93,8 @@ def find_new_cookies(
             key = (
                 cookie.get("name"),
                 cookie.get("domain"),
-                cookie.get("path")
+                cookie.get("path"),
+                cookie.get("partitionKey")
             )
 
             if key not in before:

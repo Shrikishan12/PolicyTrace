@@ -1,15 +1,17 @@
-from urllib.parse import urlparse
-
 from src.alignment.cookie_evidence import (
     claim_applies_to_host, documented_cookies, print_documented_cookie_observations, related_affirmative_cookies,
 )
-from src.browser import consent
 from src.browser.behavior_pipeline import get_website_domain, is_first_party
 from src.browser.tracker_classification import (
-    TRACKING_CATEGORIES,
+    is_likely_tracking_request,
+    tracker_details,
     has_fingerprinting_signal,
 )
 
+from src.alignment.consent_timing import observed_after_accept
+from src.alignment.named_cookies import named_cookie_observations
+from src.alignment.listed_cookies import listed_cookie_match
+from src.alignment.cookie_gaps import cookie_gap
 from src.policy.action_normalizer import normalize_action
 from src.policy.audit_scope import in_audit_scope
 
@@ -65,16 +67,7 @@ def classify_browser_evidence(
                 tracker_info.get("fingerprinting")
             )
 
-            normalized_categories = {
-                str(category).strip().lower()
-                for category in evidence["tracker_categories"]
-            }
-
-            if (
-                normalized_categories.intersection(TRACKING_CATEGORIES)
-                or evidence["fingerprinting"]
-            ):
-                evidence["tracking_related"] = True
+            evidence["tracking_related"] = is_likely_tracking_request(request)
 
         return evidence
 
@@ -90,11 +83,9 @@ def collect_evidence(
     browser_behavior
 ):
     try:
-        website_domain = get_website_domain(
-            browser_behavior.get(
-                "website_url"
-            )
-        )
+        if not browser_behavior.get("website_url"):
+            return []
+        website_domain = get_website_domain(browser_behavior["website_url"])
 
         if not website_domain:
             return []
@@ -350,120 +341,61 @@ def analyze_claim(
         }
 
 
-def match_pre_consent_advertising_cookie(claim, browser_behavior):
-    """Match a narrow cookie promise against known cookie evidence."""
-    if (
-        claim.get("polarity") != "denies"
-        or claim.get("action") not in {"set", "place", "use", "retain"}
-        or str(claim.get("data_object") or "").strip().lower()
-        not in {"advertising cookies", "advertising cookie"}
-        or str(claim.get("condition") or "").strip().lower()
-        not in {"before consent", "before you accept them", "before you accept"}
-        or claim.get("entity")
-    ):
-        return []
-
-    consent = browser_behavior.get("consent") or {}
-    if (
-        browser_behavior.get("action") is not None
-        or consent.get("status") != "not_requested"
-        or "accept" not in consent.get("recognised_actions", [])
-    ):
-        return []
-
-    # A name alone does not establish a cookie's purpose. This verified
-    # fixture classification applies only to our local demo, not public sites.
-    website = urlparse(browser_behavior.get("website_url") or "")
-    if website.hostname != "127.0.0.1" or website.path not in {
-        "/wait-for-consent.html", "/cookie-before-consent.html"
-    }:
-        return []
-
-    return [
-        {"name": item["name"], "domain": item["domain"], "path": item.get("path")}
-        for item in browser_behavior.get("cookies", {}).get("new_after_page_load", [])
-        if item.get("name") == "policytrace_demo_ad"
-        and item.get("domain") == "127.0.0.1"
-    ]
-
-
-def assess_after_reject_cookie_claim(claim, reject_behavior):
-    """Use post-click cookie evidence only for an explicit advertising-cookie denial."""
-    if (
-        claim.get("polarity") != "denies"
-        or claim.get("action") not in {"set", "place", "use"}
-        or str(claim.get("data_object") or "").strip().lower()
-        not in {"advertising cookies", "advertising cookie"}
-        or str(claim.get("condition") or "").strip(" ,.;").lower()
-        not in {
-            "after you reject advertising cookies",
-            "after rejecting advertising cookies",
-            "if you reject advertising cookies",
-        }
-        or claim.get("entity")
-        or str(claim.get("actor") or "").strip().lower() not in {"", "we", "us", "our company"}
-    ):
+def assess_cookie_denial(claim, baseline, reject):
+    """Only link explicit denials, the relevant phase and a named, documented cookie."""
+    if (claim.get("permission") or claim.get("qualifier") or claim.get("polarity") != "denies" or claim.get("action") not in {"set", "place", "use"}
+            or str(claim.get("data_object") or "").strip().lower() not in {
+                "advertising cookie", "advertising cookies", "marketing cookie", "marketing cookies"}
+            or claim.get("entity")):
         return None
 
-    def finding(status, reason, cookies=None):
-        cookies = cookies or []
-        return {
-            "claim": claim,
-            "status": status,
-            "reason": reason,
-            "evidence": cookies,
-            "evidence_phase": "after Reject",
-            "evidence_tiers": {"cookie_activity": cookies},
-        }
+    condition = str(claim.get("condition") or "").strip(" ,.;").lower()
+    if condition in {"before consent", "before your consent", "before you accept them",
+                     "before you accept", "without consent", "without your consent"}:
+        behavior = baseline or {}
+        consent = behavior.get("consent", {})
+        phase, snapshot = "before consent", "new_after_page_load"
+        ready = (behavior.get("action") is None and not consent.get("clicked")
+                 and consent.get("status") == "not_requested"
+                 and "accept" in consent.get("recognised_actions", []))
+    elif condition in {"after you reject advertising cookies", "after rejecting advertising cookies",
+                       "if you reject advertising cookies"}:
+        behavior = reject or {}
+        consent = behavior.get("consent", {})
+        phase, snapshot = "after Reject", "new_after_action"
+        ready = (consent.get("action") == "reject" and consent.get("clicked") is True
+                 and consent.get("status") == "clicked"
+                 and consent.get("post_click_controls") == "recognised_controls_no_longer_visible")
+    else:
+        return None
 
-    behavior = reject_behavior or {}
-    consent = behavior.get("consent") or {}
-    if (
-        consent.get("action") != "reject"
-        or not consent.get("clicked")
-        or consent.get("status") != "clicked"
-        or consent.get("post_click_controls") != "recognised_controls_no_longer_visible"
-    ):
-        return finding(
-            "not_verifiable_with_current_test",
-            "The Reject click and subsequent disappearance of the consent controls were not both observed.",
-        )
+    matched = []
+    reason = "The required consent state was not observed. No conclusion can be drawn."
+    if ready:
+        reason = ("No new advertising cookie matched the policy source, actor and documented purpose "
+                  "in this phase. This does not establish compliance.")
+        if (str(claim.get("actor") or "").strip().lower() in {"we", "us", "our company"}
+                and claim_applies_to_host(claim, behavior)):
+            matched = [item for item in documented_cookies(behavior, snapshot, claim)
+                       if item["source_type"] == "site policy"]
+        if matched:
+            names = ", ".join(item["name"] for item in matched)
+            reason = f"Documented advertising cookie first observed {phase}: {names}. "
+            reason += "The saved choice and actual data use were not verified."
+    return {"claim": claim, "status": "potential_mismatch" if matched else "not_verifiable_with_current_test",
+            "reason": reason, "evidence_phase": phase, "evidence": matched,
+            "evidence_tiers": {"cookie_activity": matched}}
 
-    # The controlled fixture has a known purpose. On public sites require the
-    # site's own documentation, not a vendor-name inference, for a mismatch.
-    page = urlparse(behavior.get("website_url") or "")
-    if page.hostname != "127.0.0.1" or page.path != "/cookie-after-reject.html":
-        matches = documented_cookies(behavior, "new_after_action")
-        site_documented = [item for item in matches if item["source_type"] == "site policy"]
-        known_actor = str(claim.get("actor") or "").strip().lower() in {"we", "us", "our company"}
-        if site_documented and known_actor and claim_applies_to_host(claim, behavior):
-            return finding(
-                "potential_mismatch",
-                "A site-documented advertising measurement cookie was first observed after the Reject click. The saved consent state was not verified.",
-                site_documented,
-            )
-        return finding(
-            "not_verifiable_with_current_test",
-            "No new site-documented advertising cookie with a matched policy actor was observed after Reject. This does not prove compliance.",
-            matches,
-        )
 
-    cookies = [
-        {"name": item["name"], "domain": item["domain"]}
-        for item in behavior.get("cookies", {}).get("new_after_action", [])
-        if item.get("name") == "policytrace_demo_ad"
-        and item.get("domain") == "127.0.0.1"
-    ]
-    if cookies:
-        return finding(
-            "potential_mismatch",
-            "Known demo advertising cookie first observed after clicking Reject: policytrace_demo_ad.",
-            cookies,
-        )
-    return finding(
-        "not_verifiable_with_current_test",
-        "No new known advertising cookie was observed after Reject in this run. This does not prove compliance.",
-    )
+def matches_direct_evidence(claim, item):
+    """Synthetic direct evidence must match every field, including provenance."""
+    if claim.get("qualifier") or claim.get("permission"):
+        return False
+    if not isinstance(item, dict) or claim.get("polarity") not in {"affirms", "denies"}:
+        return False
+    required = ("actor", "action", "data_object", "source_url")
+    return (all(isinstance(claim.get(k), str) and claim[k].strip() for k in required)
+            and all(k in item and item[k] == claim.get(k) for k in (*required, "condition", "entity")))
 
 
 def analyze_claim_evidence_aware(claim, browser_behavior, reject_behavior=None, accept_behavior=None):
@@ -473,11 +405,38 @@ def analyze_claim_evidence_aware(claim, browser_behavior, reject_behavior=None, 
     if action:
         normalized_claim["action"] = action
 
-    after_reject = assess_after_reject_cookie_claim(normalized_claim, reject_behavior)
-    if after_reject is not None:
-        return after_reject
+    timing = observed_after_accept(
+        normalized_claim, browser_behavior, accept=accept_behavior, reject=reject_behavior
+    )
+    if timing is not None:
+        return timing
 
-    related = related_affirmative_cookies(normalized_claim, browser_behavior, accept_behavior, reject_behavior)
+    denial = assess_cookie_denial(normalized_claim, browser_behavior, reject_behavior)
+    if denial is not None:
+        return denial
+
+    from src.alignment.cookie_phases import related_analytics_cookies
+    listed = listed_cookie_match(normalized_claim, browser_behavior, accept_behavior, reject_behavior)
+    if listed is not None:
+        return listed
+    # For a split object the full quote also names its siblings. Never use
+    # a sentence-wide fallback to assign another object's cookie to this one.
+    component = normalized_claim.get("cookie_component")
+    related = [] if component else related_affirmative_cookies(
+        normalized_claim, browser_behavior, accept_behavior, reject_behavior)
+    if not related and not component:
+        related = related_analytics_cookies(normalized_claim, browser_behavior, accept_behavior, reject_behavior)
+    if not related and not component:
+        related = named_cookie_observations(normalized_claim, browser_behavior, accept_behavior, reject_behavior)
+        if related:
+            return {
+                "claim": normalized_claim,
+                "status": "observed_related_cookie",
+                "reason": "The browser observed the exact cookie name stated in the policy. "
+                          "Its purpose, data use and transmission remain unverified.",
+                "evidence": related,
+                "evidence_tiers": {"cookie_activity": related},
+            }
     if related:
         return {
             "claim": normalized_claim,
@@ -504,25 +463,9 @@ def analyze_claim_evidence_aware(claim, browser_behavior, reject_behavior=None, 
         "personal_data_payload": payload_evidence,
     }
 
-    matching_cookies = match_pre_consent_advertising_cookie(
-        normalized_claim, browser_behavior
-    )
-    if matching_cookies:
-        return {
-            "claim": normalized_claim,
-            "status": "potential_mismatch",
-            "reason": (
-                "Known demo advertising cookie set before consent: "
-                + ", ".join(item["name"] for item in matching_cookies)
-                + "."
-            ),
-            "evidence": matching_cookies,
-            "evidence_tiers": evidence_tiers,
-        }
-
     direct_action_evidence = [
         item for item in payload_evidence
-        if isinstance(item, dict) and item.get("action") == action
+        if matches_direct_evidence(normalized_claim, item)
     ]
 
     if (
@@ -552,6 +495,16 @@ def analyze_claim_evidence_aware(claim, browser_behavior, reject_behavior=None, 
             "evidence_tiers": evidence_tiers,
         }
 
+    gap = cookie_gap(normalized_claim)
+    if gap:
+        return {
+            "claim": normalized_claim,
+            "status": "not_verifiable_with_current_test" if action == "use" else "insufficient_evidence",
+            "reason": gap,
+            "evidence": [],
+            "evidence_tiers": evidence_tiers,
+        }
+
     if action == "retain" and cookie_evidence:
         return {
             "claim": normalized_claim,
@@ -569,7 +522,7 @@ def analyze_claim_evidence_aware(claim, browser_behavior, reject_behavior=None, 
             "claim": normalized_claim,
             "status": "not_verifiable_with_current_test",
             "reason": (
-                "The current audit observed page-load traffic only. It did "
+                "The browser test did "
                 "not submit data or inspect a matching personal-data payload, "
                 f"so {action} cannot be verified."
             ),
@@ -638,6 +591,9 @@ def summarize_findings(findings):
         summary = {
             "supported": 0,
             "potential_mismatch": 0,
+            "verified": 0,
+            "not_verifiable_with_current_test": 0,
+            "observed_related_cookie": 0,
             "observed_activity": 0,
             "insufficient_evidence": 0,
             "analysis_error": 0
@@ -649,8 +605,10 @@ def summarize_findings(findings):
                 "status"
             )
 
-            if status in summary:
-                summary[status] += 1
+            if isinstance(status, str) and status:
+                summary[status] = summary.get(status, 0) + 1
+            else:
+                summary["analysis_error"] = summary.get("analysis_error", 0) + 1
 
         return summary
 
@@ -1008,8 +966,13 @@ def claim_interpretation(claim):
     if entity and claim.get("action") == "share":
         phrase += f" with {entity}"
 
+    if claim.get("qualifier"):
+        phrase += " " + claim["qualifier"]
     denial = claim.get("polarity") == "denies"
-    if actor.casefold() in {"we", "us", "our company"}:
+    if claim.get("permission"):
+        verb = "does not allow" if denial else "allows"
+        text = f"The policy {verb} {actor or 'the named party'} to {phrase}."
+    elif actor.casefold() in {"we", "us", "our company"}:
         text = f"The website says it {'does not' if denial else 'may'} {phrase}."
     elif not actor:
         text = f"The policy {'denies the practice' if denial else 'describes a practice'}: {phrase}. Actor not specified."
@@ -1019,9 +982,36 @@ def claim_interpretation(claim):
         text = f"The policy says {actor} may {phrase}."
 
     if condition:
+        if condition.startswith(("If ", "Unless ", "Before ", "After ", "Without ")):
+            condition = condition[0].lower() + condition[1:]
         text += f" This statement applies {condition}."
 
     return text
+
+
+def print_tracker_details(visits):
+    """Use the same per-visit domain summary as the dashboard."""
+    for phase, label in (("pre_consent", "Page load"), ("accept", "After Accept"),
+                         ("reject", "After Reject")):
+        visit = visits.get(phase) or {}
+        consent = visit.get("consent") or {}
+        if consent.get("status") in {"BLOCKED", "browser_test_failed"}:
+            continue
+        if phase != "pre_consent" and not (
+            consent.get("clicked") is True and consent.get("status") == "clicked"
+            and consent.get("action") == phase
+        ):
+            continue
+        key = "third_party_requests" if phase == "pre_consent" else "post_action_third_party_requests"
+        requests = (visit.get("network") or {}).get(key)
+        if not isinstance(requests, list) or not requests:
+            continue
+        print(f"\n{label} | Tracker Radar domain references")
+        for row in tracker_details(requests):
+            owner = row.get("owner") or ("Owner unknown" if row["matched"] else "No record available")
+            categories = ", ".join(row.get("categories", [])) or "Category unknown"
+            print(f"  {row['domain']} ({row['requests']}) | {owner} | {categories}")
+        print("Domain categories alone do not establish what data was sent.")
 
 
 def print_consent_comparison(behavior_results, baseline_status):
@@ -1093,13 +1083,15 @@ def print_detailed_audit_report(website_url, policy_result, behavior_results):
     policy_only = behavior_results is None
     baseline = None if policy_only else behavior_results.get("pre_consent")
     baseline_status = (baseline or {}).get("consent", {}).get("status")
-    baseline_available = bool(baseline) and baseline_status not in {"BLOCKED", "browser_test_failed"}
+    baseline_available = baseline_status in {"NOT_TESTABLE", "not_requested"}
     print("\n" + "=" * 68)
     print("POLICYTRACE POLICY ANALYSIS" if policy_only else "POLICYTRACE AUDIT REPORT")
     print("=" * 68)
     if not policy_only:
         print("Website:", website_url)
     print(f"{policy_result.get('policy_kind', 'Privacy policy')}:", policy_result.get("privacy_policy_url") or "Not found")
+    if policy_result.get("policy_status"):
+        print("Policy status:", policy_result["policy_status"], policy_result.get("policy_error", ""))
     if policy_result.get("policy_discovery"):
         print("Policy discovery:", policy_result["policy_discovery"])
     if policy_result.get("policy_coverage"):
@@ -1120,6 +1112,8 @@ def print_detailed_audit_report(website_url, policy_result, behavior_results):
         print("\nPOLICY CLAIMS")
     else:
         print("\nBASELINE BROWSER TEST")
+        if baseline and baseline.get("http_status") is not None:
+            print("Landing page HTTP status:", baseline["http_status"])
         if baseline_available:
             if baseline_status == "NOT_TESTABLE":
                 print("Consent: NOT_TESTABLE (no recognised consent controls)")
@@ -1128,12 +1122,20 @@ def print_detailed_audit_report(website_url, policy_result, behavior_results):
             print("First-party requests:", len(network.get("first_party_requests", [])))
             print("Third-party requests:", len(network.get("third_party_requests", [])))
             print("Cookies created:", len(cookies.get("new_after_page_load", [])))
+            third_parties = sorted({
+                item["domain"] for item in network.get("third_party_requests", [])
+                if item.get("domain")
+            })
+            if third_parties:
+                print("Third party domains (purpose unconfirmed):", ", ".join(third_parties))
             comparison = behavior_results.get("comparison", {})
             domains = comparison.get("pre_consent_likely_tracking_domains", [])
-            print("Likely tracking domains before consent:", ", ".join(domains) or "None observed")
-            print("Direct personal-data evidence: Not observed")
+            print("Likely tracking domains on initial load:", ", ".join(domains) or "None observed")
+            print("Direct personal-data evidence: Not collected")
         elif baseline_status == "BLOCKED":
-            print(f"Status: BLOCKED (HTTP {baseline['http_status']})")
+            if baseline["consent"].get("reason"):
+                print("Reason:", baseline["consent"]["reason"])
+            print(f"Status: BLOCKED (HTTP {baseline.get('http_status', 'unknown')})")
         elif baseline_status == "browser_test_failed":
             http_status = baseline.get("http_status")
             print(f"Status: Browser test failed (HTTP {http_status})" if http_status else "Status: Browser test failed")
@@ -1142,15 +1144,26 @@ def print_detailed_audit_report(website_url, policy_result, behavior_results):
 
         print_consent_comparison(behavior_results, baseline_status)
         if baseline_available:
+            print_tracker_details(behavior_results)
+        from src.alignment.cookie_phases import print_cookie_phases
+        print_cookie_phases(behavior_results)
+        if baseline_available:
             print_documented_cookie_observations(behavior_results)
-            print("\nPOLICY CLAIMS AND AUDIT RESULTS")
+            if not policy_claims:
+                from src.alignment.cookie_phases import print_observations_only
+                print_observations_only(behavior_results)
+            else:
+                print("\nPOLICY CLAIMS AND AUDIT RESULTS")
         else:
             print("\nPOLICY CLAIMS (baseline assessment unavailable)")
 
     if not policy_claims:
+        if not policy_result.get("privacy_policy_url") and not policy_result.get("claims"):
+            print("Alignment skipped. No readable policy was available for comparison.")
+            return
         if outside_scope:
             print("No extracted claims matched this scope; this is not a pass or fail.")
-        else:
+        elif not policy_result.get("policy_error"):
             print("No concrete privacy-practice claims could be extracted.")
         return
 
@@ -1178,6 +1191,8 @@ def print_detailed_audit_report(website_url, policy_result, behavior_results):
             print("Data object:", claim.get("data_object") or "Not specified")
             print("Condition:", claim.get("condition") or "Not specified")
             print("Entity:", claim.get("entity") or "Not specified")
+            if claim.get("qualifier"):
+                print("Scope limit:", claim["qualifier"])
             if not baseline_available:
                 continue
 
@@ -1211,20 +1226,37 @@ def print_detailed_audit_report(website_url, policy_result, behavior_results):
                     domains.append(domain)
             if domains:
                 print("Domains in the matching evidence:", ", ".join(domains))
+    return findings
+
+
+def run_coverage_audit(website_url, *, policy_url=None, scope="cookies", headless=False):
+    """Run the same live pipeline for a single report or a batch coverage check."""
+    from src.policy.pipeline import analyze_website_policy, normalize_web_url
+    website_url = normalize_web_url(website_url)
+    policy = analyze_website_policy(
+        website_url, policy_url=policy_url, scope=scope, multi_document=True, review_limit=0,
+    )
+    behavior = None
+    if not policy.get("policy_only"):
+        from src.browser.behavior_pipeline import run_all_behavior_tests
+        behavior = run_all_behavior_tests(website_url, headless=headless)
+    findings = print_detailed_audit_report(website_url, policy, behavior) or []
+    return policy, behavior, findings
 
 
 def main():
     import argparse
 
-    from src.policy.pipeline import analyze_website_policy, normalize_web_url
+    from src.policy.pipeline import normalize_web_url
 
     parser = argparse.ArgumentParser(
-        description="Analyze a privacy policy or audit a website.",
+        description="Audit a live website or analyse a policy document.",
+        epilog="Example: python -m src.alignment.alignment_engine www.gov.uk --scope cookies",
     )
     parser.add_argument(
         "target",
         nargs="?",
-        help="Website domain or direct privacy policy URL.",
+        help="Use a homepage for browser testing. A direct policy URL runs text analysis only.",
     )
     parser.add_argument(
         "--url",
@@ -1232,12 +1264,15 @@ def main():
     )
     parser.add_argument(
         "--policy-url",
-        help="Privacy policy URL to use for a website audit.",
+        help="Use this policy while keeping the homepage as the browser target.",
     )
     parser.add_argument(
         "--scope", choices=("cookies", "all"), default="cookies",
         help="Show cookie-related claims by default, or use all for the full report.",
     )
+    parser.add_argument("--groq", action="store_true", help="Enable selective external review of policy sentences.")
+    parser.add_argument("--headed", action="store_true", help="Show Chromium while testing.")
+    parser.add_argument("--json", metavar="FILE", help="Write a redacted JSON report.")
     args = parser.parse_args()
 
     if args.target is not None and args.url is not None:
@@ -1249,17 +1284,14 @@ def main():
     except ValueError as ex:
         parser.error(str(ex))
 
-    policy_result = analyze_website_policy(
-        website_url, policy_url=policy_url, scope=args.scope, multi_document=True,
-    )
-    if policy_result.get("policy_only"):
-        print_detailed_audit_report(website_url, policy_result, None)
-        return
-
-    from src.browser.behavior_pipeline import run_all_behavior_tests
-
-    behavior_results = run_all_behavior_tests(website_url)
-    print_detailed_audit_report(website_url, policy_result, behavior_results)
+    from src.audit import run_audit, build_report
+    policy_result, behavior = run_audit(website_url, policy_url, args.scope, args.groq, not args.headed)
+    print_detailed_audit_report(website_url, policy_result, behavior)
+    if args.json:
+        from pathlib import Path
+        import json
+        report = build_report(website_url, policy_result, behavior)
+        Path(args.json).write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

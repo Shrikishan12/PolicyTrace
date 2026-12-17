@@ -79,6 +79,7 @@ def lookup_domain(hostname):
             "tracker_radar_domain": data.get("domain"),
             "owner": owner.get("name"),
             "display_name": owner.get("displayName"),
+            "owner_policy": owner.get("privacyPolicy"),
             "categories": data.get("categories", []),
             "fingerprinting": data.get("fingerprinting"),
             "prevalence": data.get("prevalence"),

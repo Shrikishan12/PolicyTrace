@@ -17,23 +17,23 @@ def is_topic_label(text):
 def extract_policy_text(html):
     soup = BeautifulSoup(html, "html.parser")
 
-    for element in soup([
-        "script",
-        "style",
-        "noscript",
-        "nav",
-        "header",
-        "footer"
-    ]):
+    for element in soup.select(
+        "head, title, script, style, noscript, template, nav, header, footer, "
+        "menu, select, button, [role=navigation], [role=menu], [role=menubar]"
+    ):
         element.decompose()
 
-    # Headings without punctuation must not prefix the next policy
-    # sentence, or a leading conditional can disappear during parsing.
-    for heading in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6"]):
-        title = heading.get_text(" ", strip=True)
-        if title and title[-1] not in ".!?":
-            heading.clear()
-            heading.append(title + ".")
+    # In-page contents links are often outside a semantic navigation element.
+    # Keep inline links that form part of a sentence.
+    for link in soup.select('a[href^="#"]'):
+        parent = link.parent
+        while parent.name in {"span", "strong", "b", "em", "i"}:
+            parent = parent.parent
+        if (parent.name in {"li", "p", "div", "section", "aside", "main"}
+                and not link.get_text(strip=True).endswith((".", "!", "?"))
+                and all(s.find_parent("a", href=re.compile("^#"))
+                        for s in parent.strings if s.strip())):
+            link.decompose()
 
     # Policy lists sometimes put a plain-text topic label before a
     # complete sentence. Separate the label before spaCy sees it.
@@ -54,11 +54,18 @@ def extract_policy_text(html):
                 lead.clear()
                 lead.append(label[:-1].rstrip() + ".")
 
-    main_content = soup.find("main")
+    # Keep sentences separate even if a paragraph or list item has no full stop.
+    # Leave a colon open when it introduces a list of data types.
+    for block in reversed(soup.select("h1, h2, h3, h4, h5, h6, p, li, dt, dd, [role=heading]")):
+        last = next((s for s in reversed(list(block.strings)) if s.strip()), None)
+        if last and last.rstrip()[-1] not in ".!?:;":
+            last.replace_with(last.rstrip() + ".")
+
+    main_content = soup.select_one("main, [role=main]")
 
     if main_content:
         text = main_content.get_text(" ", strip=True)
     else:
         text = soup.get_text(" ", strip=True)
 
-    return text
+    return " ".join(text.split())

@@ -1,14 +1,33 @@
+import re
+
 import spacy
 
 PRIVACY_ACTIONS = {
-    "collect", "gather", "obtain", "receive",
+    "collect", "capture", "gather", "obtain", "receive",
     "share", "disclose", "sell", "use", "process",
-    "store", "retain", "keep",
+    "store", "retain", "keep", "set", "place", "transfer", "provide",
 }
 
-# Supplementary check for bare "no" as a noun-phrase negator, e.g.
-# "a no data sharing policy" — see fix #3 above.
-NO_WINDOW_WORDS = 4
+RECIPIENT_NOUNS = {
+    "party", "partner", "vendor", "provider", "advertiser", "affiliate",
+    "processor", "subsidiary", "authority", "company", "contractor", "agency",
+    "organization", "organisation", "entity", "supplier", "recipient",
+}
+
+
+def direct_object(action):
+    return next((c for c in action.children if c.dep_ in {"dobj", "obj", "nsubjpass"}), None)
+
+
+def negative_object(action):
+    obj = direct_object(action)
+    if obj is None:
+        for conjunct in action.conjuncts:
+            if conjunct.i > action.i and not find_direct_actor(conjunct):
+                obj = direct_object(conjunct)
+                if obj is not None:
+                    break
+    return obj is not None and any(c.dep_ == "det" and c.lower_ == "no" for c in obj.children)
 
 
 def load_nlp_model():
@@ -21,18 +40,17 @@ def load_nlp_model():
 
 def get_phrase(token, keep_conjunction=False):
     try:
-        token_indices = {token.i}
-        for child in token.children:
-            if child.dep_ in {"det", "amod", "compound", "poss"}:
-                token_indices.add(child.i)
+        # Include nested compounds, such as Google in Google Analytics cookies.
+        token_indices = set()
+        pending = [token, *token.conjuncts]
+        while pending:
+            word = pending.pop()
+            if word.i not in token_indices:
+                token_indices.add(word.i)
+                pending.extend(c for c in word.children if c.dep_ in {"det", "amod", "compound", "poss"})
         if keep_conjunction and token.conjuncts:
             for member in (token, *token.conjuncts):
                 token_indices.update(child.i for child in member.children if child.dep_ == "cc")
-        for conjunct in token.conjuncts:
-            token_indices.add(conjunct.i)
-            for child in conjunct.children:
-                if child.dep_ in {"det", "amod", "compound", "poss"}:
-                    token_indices.add(child.i)
         token_indices = sorted(token_indices)
         return " ".join(token.doc[i].text for i in token_indices)
     except Exception as ex:
@@ -45,6 +63,13 @@ def find_direct_actor(action_token):
         for child in action_token.children:
             if child.dep_ == "nsubj":
                 return get_phrase(child, keep_conjunction=True)
+            if child.dep_ == "agent" and child.lower_ == "by":
+                for agent in child.children:
+                    if agent.dep_ == "pobj" and (
+                        agent.lemma_.lower() in RECIPIENT_NOUNS
+                        or agent.pos_ == "PROPN" or agent.lower_ in {"us", "them", "you"}
+                    ):
+                        return get_phrase(agent, keep_conjunction=True)
         return None
     except Exception as ex:
         print(f"[ERROR] Direct actor extraction failed: {ex}")
@@ -79,6 +104,42 @@ def is_visitor_instruction(action_token):
     visitor = actor in {"you", "yourself"} or actor.startswith(("your browser", "your device"))
     if visitor:
         return True
+    if action_token.lemma_ in {"provide", "transfer"}:
+        # A visitor's request to export their data does not assert routine sharing.
+        if any(p.lemma_ in {"request", "wish", "ask"} and
+               (find_actor(p) or "").lower() == "you" for p in action_token.ancestors):
+            return True
+        if not actor and not find_passive_subject(action_token) and any(
+            (find_actor(p) or "").lower() == "you" for p in action_token.ancestors
+        ):
+            return True
+    # A visitor using the site is different from the site using visitor data.
+    obj = direct_object(action_token)
+    if (action_token.lemma_ == "use" and obj is not None
+            and re.fullmatch(r"(?:(?:this|our|the|these) )?(?:sites?|websites?|apps?|applications?|"
+                             r"services?|platforms?)", get_phrase(obj), re.I)):
+        return True
+
+    # A named site inside a notification example is still part of browser help.
+    # Limit this to the nested clause so a separate site statement survives.
+    current = action_token
+    for parent in action_token.ancestors:
+        if current.dep_ == "conj" and find_direct_actor(current):
+            break
+        if parent.lemma_ == "configure" and any(
+            child.lower_ == "browser" for child in parent.children
+        ):
+            return True
+        current = parent
+
+    if not actor and action_token.dep_ == "xcomp":
+        parent = action_token.head
+        if parent.lemma_ in {"ask", "instruct", "advise", "encourage"}:
+            if any(c.lower_ == "you" and c.dep_ in {"dobj", "obj"} for c in parent.children):
+                return True
+        if parent.lemma_ in {"choose", "decide", "want", "wish", "like", "agree", "need"}:
+            if (find_actor(parent) or "").casefold() == "you":
+                return True
 
     # A named party's assertion is not excluded by nearby instructional words.
     # Only unresolved/browser-side actions need the surrounding grammar check.
@@ -159,14 +220,24 @@ def find_data_object(action_token, visited=None):
         return None
 
 
-def find_entity(action_token):
+def recipient_token(action_token):
     try:
         # A recipient belongs to this action, not to a coordinated verb.
-        for token in action_token.children:
-            if token.dep_ == "prep" and token.text.lower() in {"with", "to"}:
+        heads = [action_token]
+        obj = direct_object(action_token)
+        if obj is not None and action_token.lemma_ in {"share", "disclose", "provide", "transfer", "sell"}:
+            # The parser may attach "with advertisers" to the data noun.
+            heads.append(obj)
+        for head in heads:
+            for token in head.children:
+                if token.dep_ != "prep" or token.lower_ not in {"with", "to"}:
+                    continue
                 for child in token.children:
-                    if child.dep_ == "pobj":
-                        return get_phrase(child)
+                    if child.dep_ != "pobj" or child.lemma_.lower() in {"consent", "permission"}:
+                        continue
+                    if head != action_token and child.lemma_.lower() not in RECIPIENT_NOUNS:
+                        continue
+                    return child
 
         return None
     except Exception as ex:
@@ -174,25 +245,39 @@ def find_entity(action_token):
         return None
 
 
+def find_entity(action_token):
+    recipient = recipient_token(action_token)
+    return get_phrase(recipient, keep_conjunction=True) if recipient is not None else None
+
+
 def detect_polarity(action_token, sentence):
     try:
+        if negative_object(action_token):
+            return "denies"
         for child in action_token.children:
-            if child.dep_ == "neg":
+            if child.dep_ == "neg" or (child.dep_ == "advmod" and child.lower_ == "never"):
+                return "denies"
+            if child.dep_ == "advmod" and child.lower_ == "longer" and any(
+                c.lower_ == "no" for c in child.children
+            ):
+                return "denies"
+            if child.dep_ == "nsubj" and any(c.lower_ == "no" and c.dep_ == "det" for c in child.children):
+                return "denies"
+
+        if action_token.dep_ in {"ccomp", "xcomp"} and action_token.head.lemma_ in {"allow", "permit"}:
+            if any(child.dep_ == "neg" for child in action_token.head.children):
                 return "denies"
 
         if action_token.dep_ == "conj":
+            # A contrast or a new subject starts another assertion.
+            if (any(c.dep_ in {"nsubj", "nsubjpass"} for c in action_token.children)
+                    or any(t.lower_ in {"but", "however"} for t in sentence.doc[action_token.head.i:action_token.i])):
+                return "affirms"
             parent_polarity = detect_polarity(action_token.head, sentence)
             if parent_polarity == "denies":
+                if negative_object(action_token.head) and direct_object(action_token) is not None:
+                    return "affirms"
                 return "denies"
-
-        # FIX 3: bare "no" check, scoped to a short window of words
-        # immediately before the action token, within this sentence only.
-        sentence_text = sentence.text
-        token_offset_in_sentence = action_token.idx - sentence.start_char
-        prefix = sentence_text[:token_offset_in_sentence]
-        window = " ".join(prefix.split()[-NO_WINDOW_WORDS:])
-        if any(w.lower() == "no" for w in window.split()):
-            return "denies"
 
         return "affirms"
     except Exception as ex:
@@ -203,9 +288,26 @@ def detect_polarity(action_token, sentence):
 def is_privacy_action(token):
     try:
         lemma = token.lemma_.lower()
-        if lemma not in PRIVACY_ACTIONS:
+        if lemma in {"set", "place"} and not any(t.lower_ in {"cookie", "cookies"} for t in token.sent):
             return False
-        return token.pos_ == "VERB"
+        if lemma not in PRIVACY_ACTIONS or token.pos_ != "VERB":
+            return False
+        # "Kept confidential" describes protection, not a retention promise.
+        if lemma == "keep" and any(
+            c.dep_ in {"oprd", "acomp"} and c.lower_ in {"confidential", "private", "secure", "safe"}
+            for c in token.children
+        ):
+            return False
+        if lemma in {"transfer", "provide"}:
+            # Geography alone and ordinary service provision do not imply disclosure.
+            obj = direct_object(token)
+            if obj is None or obj.lemma_.lower() not in {
+                "data", "datum", "information", "detail", "address", "email", "identifier", "record", "pii"
+            }:
+                return False
+            recipient = recipient_token(token)
+            return recipient is not None and recipient.lemma_.lower() in RECIPIENT_NOUNS
+        return True
     except Exception as ex:
         print(f"[ERROR] Privacy-action detection failed: {ex}")
         return False
@@ -267,9 +369,12 @@ def resolve_data_reference(data_object, sentence):
 
 
 def find_leading_condition(sentence, action):
-    """Keep a leading if/unless clause on the actions it governs."""
-    marker = sentence[0]
-    if marker.lower_ not in {"if", "unless"} or marker.dep_ != "mark":
+    """Keep leading conditions on the actions they govern."""
+    offset = 3 if sentence[:3].text.lower() == "for example," else 0
+    if len(sentence) <= offset:
+        return None
+    marker = sentence[offset]
+    if marker.lower_ not in {"if", "unless", "when"} or marker.dep_ not in {"mark", "advmod"}:
         return None
 
     condition_verb = marker.head
@@ -292,27 +397,87 @@ def find_leading_condition(sentence, action):
     return sentence.doc[marker.i:end].text.rstrip(" ,;")
 
 
+def action_condition(sentence, action):
+    leading = find_leading_condition(sentence, action)
+    if leading:
+        return leading
+    for child in action.children:
+        if child.i <= action.i or child.dep_ not in {"advcl", "prep"}:
+            continue
+        clause = sentence.doc[child.left_edge.i:child.right_edge.i + 1].text.rstrip(" .;,")
+        if re.match(r"^(?:only )?(?:if|unless|when)\b", clause, re.I):
+            return clause
+        if re.fullmatch(
+            r"(?:only )?(?:before|after|with|without) (?:you (?:consent|agree|accept(?: them)?)|"
+            r"(?:(?:their|your) )?(?:explicit )?consent)", clause, re.I
+        ):
+            return clause
+    return None
+
+
+def action_qualifier(sentence, action):
+    """Keep explicit purpose limits and retention periods with the relevant action."""
+    tail = sentence.doc[action.i + 1:sentence.end]
+    if not tail:
+        return None
+    suffix = tail.text
+    if action.lemma_ in {"keep", "retain", "store"}:
+        duration = re.search(
+            r"\bfor (?:no more than |up to |at most )?\d+ (?:hours?|days?|months?|years?)\b",
+            suffix, re.I,
+        )
+        if duration and not any(t.pos_ == "VERB" and t.idx < tail.start_char + duration.start() for t in tail):
+            return duration.group()
+    if action.lemma_ in {"use", "share", "process"}:
+        purpose = re.search(
+            r"\b(?:for (?:their|its|our) own purposes|only for (?:[\w-]+ ){1,7}purposes)\b",
+            suffix, re.I,
+        )
+        if purpose:
+            before = suffix[:purpose.start()].strip()
+            if not re.search(r"\b(?:but|however)\b", before, re.I) and (
+                not any(t.pos_ == "VERB" and t.idx < tail.start_char + purpose.start() for t in tail)
+                or re.match(r"^(?:or|and) (?:use|share)\b", before, re.I)
+            ):
+                return purpose.group()
+    return None
+
+
 def extract_claim(sentence, action_token):
     try:
         if is_visitor_instruction(action_token):
             return None
         actor = find_actor(action_token)
+        if actor and actor.lower().startswith("no "):
+            actor = actor[3:]
         data_object = find_data_object(action_token)
         entity = find_entity(action_token)
         polarity = detect_polarity(action_token, sentence)
 
         if data_object:
             data_object = resolve_data_reference(data_object, sentence)
+            if negative_object(action_token):
+                data_object = re.sub(r"^no\s+", "", data_object, flags=re.I)
 
-        return {
+        claim = {
             "sentence": sentence.text.strip(),
             "actor": actor,
-            "action": action_token.lemma_.lower(),
+            "action": ("share" if action_token.lemma_ in {"transfer", "provide"}
+                       else action_token.lemma_.lower()),
             "polarity": polarity,
             "data_object": data_object,
             "entity": entity,
-            "condition": find_leading_condition(sentence, action_token),
+            "condition": action_condition(sentence, action_token),
         }
+        qualifier = action_qualifier(sentence, action_token)
+        if qualifier:
+            claim["qualifier"] = qualifier
+        parent = action_token
+        while parent.dep_ == "conj" and not find_direct_actor(parent):
+            parent = parent.head
+        if parent.dep_ in {"ccomp", "xcomp"} and parent.head.lemma_ in {"allow", "permit"}:
+            claim["permission"] = True
+        return claim
     except Exception as ex:
         print(f"[ERROR] Claim extraction failed: {ex}")
         return None

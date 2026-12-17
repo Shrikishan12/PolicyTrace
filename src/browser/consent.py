@@ -11,6 +11,7 @@ ACCEPT_TEXTS = [
     "Agree",
     "Accept Cookies",
     "Accept All Cookies",
+    "Accept additional cookies", "Allow all cookies", "Accept optional cookies",
 ]
 
 REJECT_TEXTS = [
@@ -20,12 +21,23 @@ REJECT_TEXTS = [
     "Deny",
     "Reject Cookies",
     "Reject All Cookies",
+    "Reject additional cookies", "Reject optional cookies", "Decline all cookies",
+    "Use necessary cookies only", "Only necessary cookies",
 ]
 
+
+ACCEPT_TEXTS.extend(["Allow optional cookies", "Agree to all cookies"])
+REJECT_TEXTS.extend([
+    "Decline all", "Deny all", "Reject non-essential cookies",
+    "Reject nonessential cookies", "Necessary cookies only",
+    "Essential cookies only", "Accept necessary cookies only",
+    "Accept essential cookies only",
+])
 
 # Recognise known consent containers plus semantic cookie dialogs.
 CONSENT_CONTAINERS = (
     '#onetrust-banner-sdk, #onetrust-pc-sdk, #CybotCookiebotDialog, '
+    '.govuk-cookie-banner, [data-module="govuk-cookie-banner"], '
     '#didomi-notice, #didomi-popup, [data-cookie-consent], '
     '[aria-label*="cookie consent" i], [aria-label*="cookie banner" i], '
     '[aria-label*="cookie preferences" i], [aria-label*="cookie settings" i]'
@@ -39,7 +51,7 @@ SCOPED_PREFERENCE_TEXTS = ("Customize", "Manage preferences", "More options")
 
 
 def exact_button_labels(texts):
-    return re.compile(r"^\s*(?:" + "|".join(re.escape(text) for text in texts) + r")\s*$", re.IGNORECASE)
+    return re.compile(r"^\s*(?:" + "|".join(r"\s+".join(map(re.escape, text.split())) for text in texts) + r")\s*$", re.IGNORECASE)
 
 
 def unique_button(scope, texts):
@@ -60,7 +72,11 @@ def unique_button(scope, texts):
 def consent_scopes(frame):
     explicit = frame.locator(CONSENT_CONTAINERS)
     dialogs = frame.locator("dialog, [role=dialog], [role=alertdialog]").filter(has_text=COOKIE_CONTEXT)
-    return (explicit.or_(dialogs)).all()
+    banners = frame.locator(
+        '#cookie-banner, #cookie-consent, #cookie-notice, .cookie-banner, '
+        '.cookie-consent, .cookie-notice, [role="region"][aria-label*="cookie" i]'
+    ).filter(has_text=COOKIE_CONTEXT)
+    return explicit.or_(dialogs).or_(banners).all()
 
 
 def find_consent_control(page, action):

@@ -1,4 +1,23 @@
 venv/
 .env
 __pycache__/
-*.pyc   
+*.pyc
+data/audits.sqlite3*
+data/policyie/
+data/piextract/
+
+# Local configuration, backups and audit evidence
+/.venv/
+.env.*
+!.env.example
+/PolicyTrace_Archive/
+/reports/
+/data/
+*.sqlite*
+*.db
+*.log
+*.zip
+*.har
+*.pem
+*.key
+/tmp*/

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>PolicyTrace | Privacy audits</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<header><div class="wrap bar">
+  <div class="brand"><svg width="28" height="32" viewBox="0 0 28 32" fill="none" aria-hidden="true"><path d="M14 2 26 7v9c0 6-6 11-12 14C8 27 2 22 2 16V7Z" stroke="currentColor" stroke-width="2.5"/><path d="m8 15 4 4 8-9" stroke="currentColor" stroke-width="2.5"/></svg>PolicyTrace</div>
+  <span class="local">Local workspace</span>
+</div></header>
+<main class="wrap">
+  <h1>Website privacy audit</h1>
+  <p id="serverNotice" class="error" role="status" hidden></p>
+    <p class="intro">Compare privacy claims with cookies and network requests across three browser visits.</p>
+  <div class="grid">
+    <div>
+      <form id="audit">
+        
+        <div id="webFields">
+          <label for="target">Website or policy URL</label>
+          <input id="target" required placeholder="example.org" autocomplete="off" spellcheck="false">
+          <div class="fields">
+            <div><label for="policy">Policy URL <small>Optional</small></label>
+              <input id="policy" placeholder="Discover automatically" autocomplete="off"></div>
+            <div><label for="scope">Claims to review</label>
+              <select id="scope"><option value="cookies">Cookie claims</option><option value="all">All claims</option></select></div>
+          </div>
+          <p>Use public pages only. Chromium may click Accept and Reject in separate signed out sessions. A recognized policy page runs text analysis only.</p>
+        </div>
+        
+          <button id="run" class="solid">Start audit</button>
+        <p role="status" id="progress"></p>
+      </form>
+        <div id="report" aria-label="Audit results" tabindex="-1" hidden></div>
+    </div>
+    <aside>
+      <section><h2>Recent audits</h2><div id="history"></div></section>
+      <p>Reports are stored on this computer. Cookie values and raw requests are excluded. PolicyTrace does not determine legal compliance.</p>
+    </aside>
+  </div>
+</main>
+</body>
+</html>

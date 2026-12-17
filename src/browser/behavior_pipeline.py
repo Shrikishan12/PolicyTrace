@@ -1,4 +1,5 @@
 from urllib.parse import urlparse
+from src.browser.protocol_retry import TRANSIENT_ERRORS, navigation_error, transport_options
 
 import tldextract
 
@@ -6,6 +7,7 @@ from src.trackers.tracker_radar import (
     lookup_domain
 )
 
+from src.crawler.page_checks import is_verification_screen
 from src.browser.cookie_observer import (
     get_cookies,
     find_new_cookies
@@ -133,6 +135,9 @@ def enrich_third_party_requests(
     third_party_requests
 ):
     enriched = []
+    # Large domain records can recur hundreds of times in one visit.
+    # Keep the cache local so a later audit picks up dataset changes.
+    by_host = {}
 
     try:
         for request in third_party_requests:
@@ -141,11 +146,9 @@ def enrich_third_party_requests(
                 "domain"
             )
 
-            tracker_info = (
-                lookup_domain(
-                    domain
-                )
-            )
+            if domain not in by_host:
+                by_host[domain] = lookup_domain(domain)
+            tracker_info = by_host[domain]
 
             enriched.append({
                 **request,
@@ -227,7 +230,8 @@ def summarize_consent_comparison(results):
         behavior = results.get(action, {})
         consent = behavior.get("consent", {})
 
-        if not consent.get("clicked"):
+        if not (consent.get("clicked") is True and consent.get("status") == "clicked"
+                and consent.get("action") == action):
             if consent.get("status") == "NOT_TESTABLE":
                 message = (
                     "No recognised consent banner was found; this action "
@@ -280,11 +284,30 @@ def summarize_consent_comparison(results):
     return comparison
 
 
-def run_behavior_test(
-    website_url,
-    action=None,
-    headless=False,
-):
+FIRST_RESPONSE = "waiting for the first page response"
+
+
+def run_behavior_test(website_url, action=None, headless=False):
+    visit = _run_behavior_attempt(website_url, action, headless, 40000)
+    if (visit.get("error_stage") == FIRST_RESPONSE
+            and visit.get("http_status") is None
+            and visit.get("error") in TRANSIENT_ERRORS
+            and visit.get("consent", {}).get("status") == "browser_test_failed"):
+        # Discard the entire failed session, including partial request records.
+        retry = _run_behavior_attempt(
+            website_url, action, headless, 20000,
+            http1=visit["error"] == "ERR_HTTP2_PROTOCOL_ERROR",
+        )
+        retry["retry_reason"] = visit["error"]
+        if visit["error"] == "ERR_HTTP2_PROTOCOL_ERROR":
+            retry["retry_transport"] = "HTTP/1.1"
+        return retry
+    return visit
+
+
+def _run_behavior_attempt(website_url, action, headless, timeout_ms, *, http1=False):
+    stage = "starting Playwright"
+    http_status = None
     try:
         from playwright.sync_api import sync_playwright
         from src.browser.network_monitor import (
@@ -293,10 +316,12 @@ def run_behavior_test(
 
         with sync_playwright() as p:
 
+            stage = "launching Chromium"
             browser = p.chromium.launch(
-                headless=headless
+                headless=headless, **transport_options(http1)
             )
 
+            stage = "creating a browser session"
             context = browser.new_context()
 
             page = context.new_page()
@@ -325,10 +350,11 @@ def run_behavior_test(
                 context
             )
 
+            stage = FIRST_RESPONSE
             response = page.goto(
                 website_url,
                 wait_until="commit",
-                timeout=60000
+                timeout=timeout_ms
             )
             http_status = response.status if response is not None else None
             if response is not None and response.status >= 400:
@@ -347,10 +373,24 @@ def run_behavior_test(
                     "network": {},
                 }
 
-            page.wait_for_timeout(
-                5000
-            )
+            stage = "waiting for the page DOM (60 seconds)"
+            page.wait_for_load_state("domcontentloaded", timeout=60000)
+            stage = "checking consent controls"
+            page.wait_for_timeout(5000)
 
+            # Some verification pages return HTTP 200 and set their own cookies.
+            # Exclude those visits before any interaction or claim comparison.
+            if is_verification_screen(page.title(), page.locator("body").inner_text(timeout=5000)):
+                final_page = audit_page_url(page.url)
+                browser.close()
+                return {
+                    "website_url": website_url, "action": action,
+                    "http_status": http_status, "final_page": final_page,
+                    "consent_clicked": False,
+                    "consent": {"action": action, "clicked": False, "status": "BLOCKED",
+                                "reason": "A verification screen replaced the target page."},
+                    "cookies": {}, "network": {},
+                }
             recognised_actions = wait_for_consent_actions(page, action, check_preferences=True)
             preferences_available = find_preferences_control(page) is not None
             preferences = {"status": "not_requested", "label": None}
@@ -360,6 +400,7 @@ def run_behavior_test(
                     recognised_actions = wait_for_consent_actions(page, action, timeout_ms=3000)
             final_page = audit_page_url(page.url)
 
+            stage = "reading page load cookies"
             cookies_after_load = get_cookies(
                 context
             )
@@ -390,6 +431,7 @@ def run_behavior_test(
                 "reject"
             }:
 
+                stage = "checking the consent choice"
                 if recognised_actions:
                     consent = click_consent(
                         page,
@@ -413,6 +455,7 @@ def run_behavior_test(
             if action and not consent["clicked"] and preferences["status"] == "opened":
                 consent["status"] = "preference_choice_not_found" if action not in recognised_actions else consent["status"]
 
+            stage = "reading final cookies"
             cookies_after_action = get_cookies(
                 context
             )
@@ -443,6 +486,7 @@ def run_behavior_test(
                 website_url
             )
 
+            stage = "closing Chromium"
             browser.close()
 
             return {
@@ -454,12 +498,12 @@ def run_behavior_test(
                 "final_page": final_page,
 
                 "cookies": {
-                    "before": cookies_before,
+                    "before": cookies_before,  # A missing snapshot cannot establish absence.
                     "after_page_load": cookies_after_load,
                     "new_after_page_load": (
                         new_cookies_after_load
                     ),
-                    "after_action": cookies_after_action,
+                    "after_action": cookies_after_action,  # Includes cookies present before the click.
                     "new_after_action": (
                         new_cookies_after_action
                     )
@@ -494,13 +538,16 @@ def run_behavior_test(
     except Exception as ex:
 
         print(
-            f"[ERROR] Browser behavior test failed: {ex}"
+            f"[ERROR] {type(ex).__name__} while {stage}"
         )
 
         return {
             "website_url": website_url,
             "action": action,
             "consent_clicked": False,
+            "error": navigation_error(ex) if stage == FIRST_RESPONSE else type(ex).__name__,
+            "error_stage": stage,
+            "http_status": http_status,
             "consent": {
                 "action": action,
                 "clicked": False,

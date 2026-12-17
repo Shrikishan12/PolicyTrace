@@ -10,7 +10,9 @@ def find_links(html, base_url):
     links = []
 
     for a in soup.find_all("a", href=True):
-        text = a.get_text(" ", strip=True)
+        image = a.find("img", alt=True)
+        text = " ".join((a.get_text(" ", strip=True) or a.get("aria-label")
+                         or a.get("title") or (image and image.get("alt")) or "").split())
         href = a["href"].strip()
         if not href or href.startswith("#"):
             continue
@@ -18,7 +20,8 @@ def find_links(html, base_url):
         try:
             full_url = urldefrag(urljoin(base_url, href)).url
             parts = urlsplit(full_url)
-            if parts.scheme not in {"http", "https"} or not parts.hostname:
+            if (parts.scheme not in {"http", "https"} or not parts.hostname
+                    or parts.username is not None or parts.port == 0):
                 continue
         except ValueError:
             continue
@@ -70,6 +73,14 @@ def score_privacy_link(link):
     return score
 
 
+def _unique_urls(candidates):
+    """Keep the best ranked label for each document."""
+    ranked = {}
+    for candidate in candidates:
+        ranked.setdefault(candidate["url"], candidate)
+    return list(ranked.values())
+
+
 def find_privacy_policy(links):
     candidates = []
 
@@ -88,7 +99,7 @@ def find_privacy_policy(links):
         reverse=True
     )
 
-    return candidates
+    return _unique_urls(candidates)
 
 def find_cookie_policy(links):
     """Rank document links, not buttons for changing cookie preferences."""
@@ -98,11 +109,14 @@ def find_cookie_policy(links):
         path = urlsplit(link["url"]).path.lower().rstrip("/")
         if re.search(r"\bcookies? (?:policy|notice|statement)\b", text):
             score = 10
-        elif path.rsplit("/", 1)[-1] in {
-            "cookies", "cookie-policy", "cookies-policy", "cookie-notice",
-        }:
+        elif re.search(r"\bcookies? (?:settings|preferences|choices)\b", text):
+            continue
+        elif re.fullmatch(r"cookies?(?:[-_](?:policy|notice|statement))?(?:\.(?:html?|aspx?|php))?",
+                          path.rsplit("/", 1)[-1]):
             score = 5
+        elif text in {"cookies", "how we use cookies", "our use of cookies"}:
+            score = 4
         else:
             continue
         candidates.append({**link, "score": score})
-    return sorted(candidates, key=lambda candidate: candidate["score"], reverse=True)
+    return _unique_urls(sorted(candidates, key=lambda candidate: candidate["score"], reverse=True))
